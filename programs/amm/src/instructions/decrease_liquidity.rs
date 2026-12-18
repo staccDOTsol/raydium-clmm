@@ -1,14 +1,13 @@
-use super::calculate_latest_token_fees;
 use super::modify_position;
 use crate::error::ErrorCode;
+use crate::instructions::LiquidityChangeResult;
 use crate::states::*;
+use crate::util::get_recent_epoch;
 use crate::util::{self, transfer_from_pool_vault_to_user};
 use anchor_lang::prelude::*;
-use anchor_spl::token::Token;
-use anchor_spl::token_interface::Mint;
-use anchor_spl::token_interface::{Token2022, TokenAccount};
+use anchor_spl::token::{Token, TokenAccount};
+use anchor_spl::token_interface::{self, Mint, Token2022};
 use std::cell::RefMut;
-use std::ops::DerefMut;
 
 /// Memo msg for decrease liquidity
 pub const DECREASE_MEMO_MSG: &'static [u8] = b"raydium_decrease";
@@ -20,9 +19,10 @@ pub struct DecreaseLiquidity<'info> {
     /// The token account for the tokenized position
     #[account(
         constraint = nft_account.mint == personal_position.nft_mint,
-        token::token_program = token_program,
+        constraint = nft_account.amount == 1,
+        token::authority = nft_owner
     )]
-    pub nft_account: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub nft_account: Box<Account<'info, TokenAccount>>,
 
     /// Decrease liquidity for this position
     #[account(mut, constraint = personal_position.pool_id == pool_state.key())]
@@ -31,32 +31,22 @@ pub struct DecreaseLiquidity<'info> {
     #[account(mut)]
     pub pool_state: AccountLoader<'info, PoolState>,
 
-    #[account(
-        mut,
-        seeds = [
-            POSITION_SEED.as_bytes(),
-            pool_state.key().as_ref(),
-            &personal_position.tick_lower_index.to_be_bytes(),
-            &personal_position.tick_upper_index.to_be_bytes(),
-        ],
-        bump,
-        constraint = protocol_position.pool_id == pool_state.key(),
-    )]
-    pub protocol_position: Box<Account<'info, ProtocolPositionState>>,
+    /// CHECK: Deprecated: protocol_position is deprecated and kept for compatibility.
+    pub protocol_position: UncheckedAccount<'info>,
 
     /// Token_0 vault
     #[account(
         mut,
         constraint = token_vault_0.key() == pool_state.load()?.token_vault_0
     )]
-    pub token_vault_0: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub token_vault_0: Box<Account<'info, TokenAccount>>,
 
     /// Token_1 vault
     #[account(
         mut,
         constraint = token_vault_1.key() == pool_state.load()?.token_vault_1
     )]
-    pub token_vault_1: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub token_vault_1: Box<Account<'info, TokenAccount>>,
 
     /// Stores init state for the lower tick
     #[account(mut, constraint = tick_array_lower.load()?.pool_id == pool_state.key())]
@@ -71,14 +61,14 @@ pub struct DecreaseLiquidity<'info> {
         mut,
         token::mint = token_vault_0.mint
     )]
-    pub recipient_token_account_0: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub recipient_token_account_0: Box<Account<'info, TokenAccount>>,
 
     /// The destination token account for receive amount_1
     #[account(
         mut,
         token::mint = token_vault_1.mint
     )]
-    pub recipient_token_account_1: Box<InterfaceAccount<'info, TokenAccount>>,
+    pub recipient_token_account_1: Box<Account<'info, TokenAccount>>,
 
     /// SPL program to transfer out tokens
     pub token_program: Program<'info, Token>,
@@ -93,124 +83,21 @@ pub struct DecreaseLiquidity<'info> {
     // pub tick_array_bitmap: AccountLoader<'info, TickArrayBitmapExtension>,
 }
 
-#[derive(Accounts)]
-pub struct DecreaseLiquidityV2<'info> {
-    /// The position owner or delegated authority
-    pub nft_owner: Signer<'info>,
-
-    /// The token account for the tokenized position
-    #[account(
-        constraint = nft_account.mint == personal_position.nft_mint,
-        token::token_program = token_program,
-    )]
-    pub nft_account: Box<InterfaceAccount<'info, TokenAccount>>,
-
-    /// Decrease liquidity for this position
-    #[account(mut, constraint = personal_position.pool_id == pool_state.key())]
-    pub personal_position: Box<Account<'info, PersonalPositionState>>,
-
-    #[account(mut)]
-    pub pool_state: AccountLoader<'info, PoolState>,
-
-    #[account(
-        mut,
-        seeds = [
-            POSITION_SEED.as_bytes(),
-            pool_state.key().as_ref(),
-            &personal_position.tick_lower_index.to_be_bytes(),
-            &personal_position.tick_upper_index.to_be_bytes(),
-        ],
-        bump,
-        constraint = protocol_position.pool_id == pool_state.key(),
-    )]
-    pub protocol_position: Box<Account<'info, ProtocolPositionState>>,
-
-    /// Token_0 vault
-    #[account(
-        mut,
-        constraint = token_vault_0.key() == pool_state.load()?.token_vault_0
-    )]
-    pub token_vault_0: Box<InterfaceAccount<'info, TokenAccount>>,
-
-    /// Token_1 vault
-    #[account(
-        mut,
-        constraint = token_vault_1.key() == pool_state.load()?.token_vault_1
-    )]
-    pub token_vault_1: Box<InterfaceAccount<'info, TokenAccount>>,
-
-    /// Stores init state for the lower tick
-    #[account(mut, constraint = tick_array_lower.load()?.pool_id == pool_state.key())]
-    pub tick_array_lower: AccountLoader<'info, TickArrayState>,
-
-    /// Stores init state for the upper tick
-    #[account(mut, constraint = tick_array_upper.load()?.pool_id == pool_state.key())]
-    pub tick_array_upper: AccountLoader<'info, TickArrayState>,
-
-    /// The destination token account for receive amount_0
-    #[account(
-        mut,
-        token::mint = token_vault_0.mint
-    )]
-    pub recipient_token_account_0: Box<InterfaceAccount<'info, TokenAccount>>,
-
-    /// The destination token account for receive amount_1
-    #[account(
-        mut,
-        token::mint = token_vault_1.mint
-    )]
-    pub recipient_token_account_1: Box<InterfaceAccount<'info, TokenAccount>>,
-
-    /// SPL program to transfer out tokens
-    pub token_program: Program<'info, Token>,
-    /// Token program 2022
-    pub token_program_2022: Program<'info, Token2022>,
-
-    /// memo program
-    /// CHECK:
-    #[account(
-        address = spl_memo::id()
-    )]
-    pub memo_program: UncheckedAccount<'info>,
-
-    /// The mint of token vault 0
-    #[account(
-        address = token_vault_0.mint
-    )]
-    pub vault_0_mint: Box<InterfaceAccount<'info, Mint>>,
-
-    /// The mint of token vault 1
-    #[account(
-        address = token_vault_1.mint
-    )]
-    pub vault_1_mint: Box<InterfaceAccount<'info, Mint>>,
-    // remaining account
-    // #[account(
-    //     seeds = [
-    //         POOL_TICK_ARRAY_BITMAP_SEED.as_bytes(),
-    //         pool_state.key().as_ref(),
-    //     ],
-    //     bump
-    // )]
-    // pub tick_array_bitmap: AccountLoader<'info, TickArrayBitmapExtension>,
-}
-
-pub fn decrease_liquidity_v1<'a, 'b, 'c: 'info, 'info>(
-    ctx: Context<'a, 'b, 'c, 'info, DecreaseLiquidity<'info>>,
+pub fn decrease_liquidity_v1<'info>(
+    ctx: Context<'info, DecreaseLiquidity<'info>>,
     liquidity: u128,
     amount_0_min: u64,
     amount_1_min: u64,
 ) -> Result<()> {
     decrease_liquidity(
         &ctx.accounts.pool_state,
-        &mut ctx.accounts.protocol_position,
         &mut ctx.accounts.personal_position,
-        &mut ctx.accounts.token_vault_0,
-        &mut ctx.accounts.token_vault_1,
+        &ctx.accounts.token_vault_0.to_account_info(),
+        &ctx.accounts.token_vault_1.to_account_info(),
         &ctx.accounts.tick_array_lower,
         &ctx.accounts.tick_array_upper,
-        &ctx.accounts.recipient_token_account_0,
-        &ctx.accounts.recipient_token_account_1,
+        &ctx.accounts.recipient_token_account_0.to_account_info(),
+        &ctx.accounts.recipient_token_account_1.to_account_info(),
         &ctx.accounts.token_program,
         None,
         None,
@@ -223,50 +110,21 @@ pub fn decrease_liquidity_v1<'a, 'b, 'c: 'info, 'info>(
     )
 }
 
-pub fn decrease_liquidity_v2<'a, 'b, 'c: 'info, 'info>(
-    ctx: Context<'a, 'b, 'c, 'info, DecreaseLiquidityV2<'info>>,
-    liquidity: u128,
-    amount_0_min: u64,
-    amount_1_min: u64,
-) -> Result<()> {
-    decrease_liquidity(
-        &ctx.accounts.pool_state,
-        &mut ctx.accounts.protocol_position,
-        &mut ctx.accounts.personal_position,
-        &mut ctx.accounts.token_vault_0,
-        &mut ctx.accounts.token_vault_1,
-        &ctx.accounts.tick_array_lower,
-        &ctx.accounts.tick_array_upper,
-        &ctx.accounts.recipient_token_account_0,
-        &ctx.accounts.recipient_token_account_1,
-        &ctx.accounts.token_program,
-        Some(ctx.accounts.token_program_2022.clone()),
-        Some(ctx.accounts.memo_program.clone()),
-        Some(ctx.accounts.vault_0_mint.clone()),
-        Some(ctx.accounts.vault_1_mint.clone()),
-        &ctx.remaining_accounts,
-        liquidity,
-        amount_0_min,
-        amount_1_min,
-    )
-}
-
-pub fn decrease_liquidity<'a, 'b, 'c: 'info, 'info>(
+pub fn decrease_liquidity<'b, 'info>(
     pool_state_loader: &'b AccountLoader<'info, PoolState>,
-    protocol_position: &'b mut Box<Account<'info, ProtocolPositionState>>,
     personal_position: &'b mut Box<Account<'info, PersonalPositionState>>,
-    token_vault_0: &'b mut Box<InterfaceAccount<'info, TokenAccount>>,
-    token_vault_1: &'b mut Box<InterfaceAccount<'info, TokenAccount>>,
+    token_vault_0: &'b AccountInfo<'info>,
+    token_vault_1: &'b AccountInfo<'info>,
     tick_array_lower_loader: &'b AccountLoader<'info, TickArrayState>,
     tick_array_upper_loader: &'b AccountLoader<'info, TickArrayState>,
-    recipient_token_account_0: &'b Box<InterfaceAccount<'info, TokenAccount>>,
-    recipient_token_account_1: &'b Box<InterfaceAccount<'info, TokenAccount>>,
+    recipient_token_account_0: &'b AccountInfo<'info>,
+    recipient_token_account_1: &'b AccountInfo<'info>,
     token_program: &'b Program<'info, Token>,
     token_program_2022: Option<Program<'info, Token2022>>,
     _memo_program: Option<UncheckedAccount<'info>>,
     vault_0_mint: Option<Box<InterfaceAccount<'info, Mint>>>,
     vault_1_mint: Option<Box<InterfaceAccount<'info, Mint>>>,
-    remaining_accounts: &'c [AccountInfo<'info>],
+    remaining_accounts: &'info [AccountInfo<'info>],
     liquidity: u128,
     amount_0_min: u64,
     amount_1_min: u64,
@@ -275,7 +133,7 @@ pub fn decrease_liquidity<'a, 'b, 'c: 'info, 'info>(
     //     let memp_program = accounts.memo_program.as_ref().unwrap().to_account_info();
     //     invoke_memo_instruction(DECREASE_MEMO_MSG, memp_program)?;
     // }
-    assert!(liquidity <= personal_position.liquidity);
+    require_gte!(personal_position.liquidity, liquidity);
     let liquidity_before;
     let pool_sqrt_price_x64;
     let pool_tick_current;
@@ -320,7 +178,6 @@ pub fn decrease_liquidity<'a, 'b, 'c: 'info, 'info>(
     let (decrease_amount_0, latest_fees_owed_0, decrease_amount_1, latest_fees_owed_1) =
         decrease_liquidity_and_update_position(
             pool_state_loader,
-            protocol_position,
             personal_position,
             tick_array_lower_loader,
             tick_array_upper_loader,
@@ -330,13 +187,11 @@ pub fn decrease_liquidity<'a, 'b, 'c: 'info, 'info>(
 
     let mut transfer_fee_0 = 0;
     let mut transfer_fee_1 = 0;
-    if vault_0_mint.is_some() {
-        transfer_fee_0 =
-            util::get_transfer_fee(vault_0_mint.clone().unwrap(), decrease_amount_0).unwrap();
+    if let Some(vault_0_mint) = vault_0_mint.clone() {
+        transfer_fee_0 = util::get_transfer_fee(vault_0_mint, decrease_amount_0)?;
     }
-    if vault_1_mint.is_some() {
-        transfer_fee_1 =
-            util::get_transfer_fee(vault_1_mint.clone().unwrap(), decrease_amount_1).unwrap();
+    if let Some(vault_1_mint) = vault_1_mint.clone() {
+        transfer_fee_1 = util::get_transfer_fee(vault_1_mint, decrease_amount_1)?;
     }
     emit!(LiquidityCalculateEvent {
         pool_liquidity: liquidity_before,
@@ -374,16 +229,14 @@ pub fn decrease_liquidity<'a, 'b, 'c: 'info, 'info>(
     let transfer_amount_0 = decrease_amount_0 + latest_fees_owed_0;
     let transfer_amount_1 = decrease_amount_1 + latest_fees_owed_1;
 
-    let mut token_2022_program_opt: Option<AccountInfo> = None;
-    if token_program_2022.is_some() {
-        token_2022_program_opt = Some(token_program_2022.clone().unwrap().to_account_info());
-    }
+    let token_2022_program_opt: Option<AccountInfo> =
+        token_program_2022.clone().map(|p| p.to_account_info());
 
     transfer_from_pool_vault_to_user(
         pool_state_loader,
-        token_vault_0,
+        &token_vault_0.to_account_info(),
         recipient_token_account_0,
-        vault_0_mint,
+        vault_0_mint.clone(),
         token_program,
         token_2022_program_opt.clone(),
         transfer_amount_0,
@@ -391,18 +244,12 @@ pub fn decrease_liquidity<'a, 'b, 'c: 'info, 'info>(
 
     transfer_from_pool_vault_to_user(
         pool_state_loader,
-        token_vault_1,
+        &token_vault_1.to_account_info(),
         recipient_token_account_1,
         vault_1_mint.clone(),
         token_program,
         token_2022_program_opt.clone(),
         transfer_amount_1,
-    )?;
-
-    check_unclaimed_fees_and_vault(
-        pool_state_loader,
-        token_vault_0.deref_mut(),
-        token_vault_1.deref_mut(),
     )?;
 
     let reward_amounts = collect_rewards(
@@ -432,50 +279,44 @@ pub fn decrease_liquidity<'a, 'b, 'c: 'info, 'info>(
     Ok(())
 }
 
-pub fn decrease_liquidity_and_update_position<'a, 'b, 'c: 'info, 'info>(
+pub fn decrease_liquidity_and_update_position<'info>(
     pool_state_loader: &AccountLoader<'info, PoolState>,
-    protocol_position: &mut Box<Account<'info, ProtocolPositionState>>,
     personal_position: &mut Box<Account<'info, PersonalPositionState>>,
     tick_array_lower: &AccountLoader<'info, TickArrayState>,
     tick_array_upper: &AccountLoader<'info, TickArrayState>,
-    tick_array_bitmap_extension: Option<&'c AccountInfo<'info>>,
+    tick_array_bitmap_extension: Option<&'info AccountInfo<'info>>,
     liquidity: u128,
 ) -> Result<(u64, u64, u64, u64)> {
     let mut pool_state = pool_state_loader.load_mut()?;
     let mut decrease_amount_0 = 0;
     let mut decrease_amount_1 = 0;
     if pool_state.get_status_by_bit(PoolStatusBitIndex::DecreaseLiquidity) {
-        (decrease_amount_0, decrease_amount_1) = burn_liquidity(
+        let LiquidityChangeResult {
+            amount_0,
+            amount_1,
+            fee_growth_inside_0_x64: fee_growth_inside_0_x64_latest,
+            fee_growth_inside_1_x64: fee_growth_inside_1_x64_latest,
+            reward_growths_inside: reward_growths_inside_latest,
+            ..
+        } = burn_liquidity(
             &mut pool_state,
             tick_array_lower,
             tick_array_upper,
-            protocol_position,
             tick_array_bitmap_extension,
+            personal_position.tick_lower_index,
+            personal_position.tick_upper_index,
             liquidity,
         )?;
 
-        personal_position.token_fees_owed_0 = calculate_latest_token_fees(
-            personal_position.token_fees_owed_0,
-            personal_position.fee_growth_inside_0_last_x64,
-            protocol_position.fee_growth_inside_0_last_x64,
-            personal_position.liquidity,
-        );
-
-        personal_position.token_fees_owed_1 = calculate_latest_token_fees(
-            personal_position.token_fees_owed_1,
-            personal_position.fee_growth_inside_1_last_x64,
-            protocol_position.fee_growth_inside_1_last_x64,
-            personal_position.liquidity,
-        );
-
-        personal_position.fee_growth_inside_0_last_x64 =
-            protocol_position.fee_growth_inside_0_last_x64;
-        personal_position.fee_growth_inside_1_last_x64 =
-            protocol_position.fee_growth_inside_1_last_x64;
-
-        // update rewards, must update before decrease liquidity
-        personal_position.update_rewards(protocol_position.reward_growth_inside, true)?;
-        personal_position.liquidity = personal_position.liquidity.checked_sub(liquidity).unwrap();
+        personal_position.decrease_liquidity(
+            liquidity,
+            fee_growth_inside_0_x64_latest,
+            fee_growth_inside_1_x64_latest,
+            reward_growths_inside_latest,
+            get_recent_epoch()?,
+        )?;
+        decrease_amount_0 = amount_0;
+        decrease_amount_1 = amount_1;
     }
 
     let mut latest_fees_owed_0 = 0;
@@ -483,27 +324,8 @@ pub fn decrease_liquidity_and_update_position<'a, 'b, 'c: 'info, 'info>(
     if pool_state.get_status_by_bit(PoolStatusBitIndex::CollectFee) {
         latest_fees_owed_0 = personal_position.token_fees_owed_0;
         latest_fees_owed_1 = personal_position.token_fees_owed_1;
-
-        require_gte!(
-            pool_state.total_fees_token_0 - pool_state.total_fees_claimed_token_0,
-            latest_fees_owed_0
-        );
-        require_gte!(
-            pool_state.total_fees_token_1 - pool_state.total_fees_claimed_token_1,
-            latest_fees_owed_1
-        );
-
         personal_position.token_fees_owed_0 = 0;
         personal_position.token_fees_owed_1 = 0;
-
-        pool_state.total_fees_claimed_token_0 = pool_state
-            .total_fees_claimed_token_0
-            .checked_add(latest_fees_owed_0)
-            .unwrap();
-        pool_state.total_fees_claimed_token_1 = pool_state
-            .total_fees_claimed_token_1
-            .checked_add(latest_fees_owed_1)
-            .unwrap();
     }
 
     Ok((
@@ -514,29 +336,29 @@ pub fn decrease_liquidity_and_update_position<'a, 'b, 'c: 'info, 'info>(
     ))
 }
 
-pub fn burn_liquidity<'c: 'info, 'info>(
+pub fn burn_liquidity<'info>(
     pool_state: &mut RefMut<PoolState>,
     tick_array_lower_loader: &AccountLoader<'info, TickArrayState>,
     tick_array_upper_loader: &AccountLoader<'info, TickArrayState>,
-    protocol_position: &mut ProtocolPositionState,
-    tickarray_bitmap_extension: Option<&'c AccountInfo<'info>>,
+    tickarray_bitmap_extension: Option<&'info AccountInfo<'info>>,
+    tick_lower_index: i32,
+    tick_upper_index: i32,
     liquidity: u128,
-) -> Result<(u64, u64)> {
+) -> Result<LiquidityChangeResult> {
     require_keys_eq!(tick_array_lower_loader.load()?.pool_id, pool_state.key());
     require_keys_eq!(tick_array_upper_loader.load()?.pool_id, pool_state.key());
     let liquidity_before = pool_state.liquidity;
     // get tick_state
     let mut tick_lower_state = *tick_array_lower_loader
         .load_mut()?
-        .get_tick_state_mut(protocol_position.tick_lower_index, pool_state.tick_spacing)?;
+        .get_tick_state_mut(tick_lower_index, pool_state.tick_spacing)?;
     let mut tick_upper_state = *tick_array_upper_loader
         .load_mut()?
-        .get_tick_state_mut(protocol_position.tick_upper_index, pool_state.tick_spacing)?;
+        .get_tick_state_mut(tick_upper_index, pool_state.tick_spacing)?;
     let clock = Clock::get()?;
-    let (amount_0, amount_1, flip_tick_lower, flip_tick_upper) = modify_position(
-        -i128::try_from(liquidity).unwrap(),
+    let result = modify_position(
+        -i128::try_from(liquidity).map_err(|_| ErrorCode::CalculateOverflow)?,
         pool_state,
-        protocol_position,
         &mut tick_lower_state,
         &mut tick_upper_state,
         clock.unix_timestamp as u64,
@@ -544,17 +366,17 @@ pub fn burn_liquidity<'c: 'info, 'info>(
 
     // update tick_state
     tick_array_lower_loader.load_mut()?.update_tick_state(
-        protocol_position.tick_lower_index,
+        tick_lower_index,
         pool_state.tick_spacing,
         tick_lower_state,
     )?;
     tick_array_upper_loader.load_mut()?.update_tick_state(
-        protocol_position.tick_upper_index,
+        tick_upper_index,
         pool_state.tick_spacing,
         tick_upper_state,
     )?;
 
-    if flip_tick_lower {
+    if result.tick_lower_flipped {
         let mut tick_array_lower = tick_array_lower_loader.load_mut()?;
         tick_array_lower.update_initialized_tick_count(false)?;
         if tick_array_lower.initialized_tick_count == 0 {
@@ -564,7 +386,7 @@ pub fn burn_liquidity<'c: 'info, 'info>(
             )?;
         }
     }
-    if flip_tick_upper {
+    if result.tick_upper_flipped {
         let mut tick_array_upper = tick_array_upper_loader.load_mut()?;
         tick_array_upper.update_initialized_tick_count(false)?;
         if tick_array_upper.initialized_tick_count == 0 {
@@ -578,16 +400,16 @@ pub fn burn_liquidity<'c: 'info, 'info>(
     emit!(LiquidityChangeEvent {
         pool_state: pool_state.key(),
         tick: pool_state.tick_current,
-        tick_lower: protocol_position.tick_lower_index,
-        tick_upper: protocol_position.tick_upper_index,
+        tick_lower: tick_lower_index,
+        tick_upper: tick_upper_index,
         liquidity_before: liquidity_before,
         liquidity_after: pool_state.liquidity,
     });
 
-    Ok((amount_0, amount_1))
+    Ok(result)
 }
 
-pub fn collect_rewards<'a, 'b, 'c, 'info>(
+pub fn collect_rewards<'b, 'info>(
     pool_state_loader: &AccountLoader<'info, PoolState>,
     remaining_accounts: &[&'info AccountInfo<'info>],
     token_program: &'b Program<'info, Token>,
@@ -615,15 +437,17 @@ pub fn collect_rewards<'a, 'b, 'c, 'info>(
     let remaining_accounts_len = remaining_accounts.len();
     let mut remaining_accounts = remaining_accounts.iter();
     for i in 0..remaining_accounts_len / reward_group_account_num {
-        let reward_token_vault =
-            InterfaceAccount::<TokenAccount>::try_from(remaining_accounts.next().unwrap())?;
-        let recipient_token_account =
-            InterfaceAccount::<TokenAccount>::try_from(remaining_accounts.next().unwrap())?;
+        let reward_token_vault = InterfaceAccount::<token_interface::TokenAccount>::try_from(
+            remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
+        )?;
+        let recipient_token_account = InterfaceAccount::<token_interface::TokenAccount>::try_from(
+            remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
+        )?;
 
         let mut reward_vault_mint: Option<Box<InterfaceAccount<Mint>>> = None;
         if need_reward_mint {
             reward_vault_mint = Some(Box::new(InterfaceAccount::<Mint>::try_from(
-                remaining_accounts.next().unwrap(),
+                remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
             )?));
         }
         require_keys_eq!(reward_token_vault.mint, recipient_token_account.mint);
@@ -653,17 +477,18 @@ pub fn collect_rewards<'a, 'b, 'c, 'info>(
                 transfer_amount,
                 reward_amount_owed
             );
-            personal_position_state.reward_infos[i].reward_amount_owed =
-                reward_amount_owed.checked_sub(transfer_amount).unwrap();
+            personal_position_state.reward_infos[i].reward_amount_owed = reward_amount_owed
+                .checked_sub(transfer_amount)
+                .ok_or(ErrorCode::CalculateOverflow)?;
             pool_state_loader
                 .load_mut()?
-                .add_reward_clamed(i, transfer_amount)?;
+                .add_reward_claimed(i, transfer_amount)?;
 
             transfer_from_pool_vault_to_user(
                 &pool_state_loader,
-                &reward_token_vault,
-                &recipient_token_account,
-                reward_vault_mint,
+                &reward_token_vault.to_account_info(),
+                &recipient_token_account.to_account_info(),
+                reward_vault_mint.clone(),
                 &token_program,
                 token_program_2022.clone(),
                 transfer_amount,
@@ -690,33 +515,6 @@ fn check_required_accounts_length(
     let remaining_accounts_len = remaining_accounts.len();
     if remaining_accounts_len != valid_reward_count * reward_group_account_num {
         return err!(ErrorCode::InvalidRewardInputAccountNumber);
-    }
-    Ok(())
-}
-
-pub fn check_unclaimed_fees_and_vault(
-    pool_state_loader: &AccountLoader<PoolState>,
-    token_vault_0: &mut InterfaceAccount<TokenAccount>,
-    token_vault_1: &mut InterfaceAccount<TokenAccount>,
-) -> Result<()> {
-    token_vault_0.reload()?;
-    token_vault_1.reload()?;
-
-    let pool_state = &mut pool_state_loader.load_mut()?;
-
-    let unclaimed_fee_token_0 = pool_state
-        .total_fees_token_0
-        .checked_sub(pool_state.total_fees_claimed_token_0)
-        .unwrap();
-    let unclaimed_fee_token_1 = pool_state
-        .total_fees_token_1
-        .checked_sub(pool_state.total_fees_claimed_token_1)
-        .unwrap();
-
-    if (unclaimed_fee_token_0 >= token_vault_0.amount && token_vault_0.amount != 0)
-        || (unclaimed_fee_token_1 >= token_vault_1.amount && token_vault_1.amount != 0)
-    {
-        pool_state.set_status_by_bit(PoolStatusBitIndex::CollectFee, PoolStatusBitFlag::Disable);
     }
     Ok(())
 }

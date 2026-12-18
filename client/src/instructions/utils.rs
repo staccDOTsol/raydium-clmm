@@ -1,9 +1,10 @@
 use anchor_lang::AccountDeserialize;
 use anyhow::Result;
-use raydium_amm_v3::libraries::fixed_point_64;
-use raydium_amm_v3::libraries::*;
-use raydium_amm_v3::states::*;
+use raydium_clmm::libraries::fixed_point_64;
+use raydium_clmm::libraries::*;
+use raydium_clmm::states::*;
 use solana_client::rpc_client::RpcClient;
+use solana_sdk::program_pack::Pack;
 use solana_sdk::{account::Account, pubkey::Pubkey};
 use spl_token_2022::{
     extension::{
@@ -17,7 +18,7 @@ use spl_token_2022::{
         non_transferable::{NonTransferable, NonTransferableAccount},
         permanent_delegate::PermanentDelegate,
         transfer_fee::{TransferFeeAmount, TransferFeeConfig, MAX_FEE_BASIS_POINTS},
-        BaseState, BaseStateWithExtensions, ExtensionType, StateWithExtensionsMut,
+        BaseState, BaseStateWithExtensions, ExtensionType, StateWithExtensions,
     },
     state::Mint,
 };
@@ -71,10 +72,10 @@ pub fn get_pool_mints_inverse_fee(
     let load_accounts = vec![token_mint_0, token_mint_1];
     let rsps = rpc_client.get_multiple_accounts(&load_accounts).unwrap();
     let epoch = rpc_client.get_epoch_info().unwrap().epoch;
-    let mut mint0_account = rsps[0].clone().ok_or("load mint0 rps error!").unwrap();
-    let mut mint1_account = rsps[1].clone().ok_or("load mint0 rps error!").unwrap();
-    let mint0_state = StateWithExtensionsMut::<Mint>::unpack(&mut mint0_account.data).unwrap();
-    let mint1_state = StateWithExtensionsMut::<Mint>::unpack(&mut mint1_account.data).unwrap();
+    let mint0_account = rsps[0].clone().ok_or("load mint0 rps error!").unwrap();
+    let mint1_account = rsps[1].clone().ok_or("load mint0 rps error!").unwrap();
+    let mint0_state = StateWithExtensions::<Mint>::unpack(&mint0_account.data).unwrap();
+    let mint1_state = StateWithExtensions::<Mint>::unpack(&mint1_account.data).unwrap();
     (
         TransferFeeInfo {
             mint: token_mint_0,
@@ -99,27 +100,27 @@ pub fn get_pool_mints_transfer_fee(
     let load_accounts = vec![token_mint_0, token_mint_1];
     let rsps = rpc_client.get_multiple_accounts(&load_accounts).unwrap();
     let epoch = rpc_client.get_epoch_info().unwrap().epoch;
-    let mut mint0_account = rsps[0].clone().ok_or("load mint0 rps error!").unwrap();
-    let mut mint1_account = rsps[1].clone().ok_or("load mint0 rps error!").unwrap();
-    let mint0_state = StateWithExtensionsMut::<Mint>::unpack(&mut mint0_account.data).unwrap();
-    let mint1_state = StateWithExtensionsMut::<Mint>::unpack(&mut mint1_account.data).unwrap();
+    let mint0_account = rsps[0].clone().ok_or("load mint0 rps error!").unwrap();
+    let mint1_account = rsps[1].clone().ok_or("load mint0 rps error!").unwrap();
+    let mint0_state = StateWithExtensions::<Mint>::unpack(&mint0_account.data).unwrap();
+    let mint1_state = StateWithExtensions::<Mint>::unpack(&mint1_account.data).unwrap();
     (
         TransferFeeInfo {
             mint: token_mint_0,
             owner: mint0_account.owner,
-            transfer_fee: get_transfer_fee(&mint0_state, pre_fee_amount_0, epoch),
+            transfer_fee: get_transfer_fee(&mint0_state, epoch, pre_fee_amount_0),
         },
         TransferFeeInfo {
             mint: token_mint_1,
             owner: mint1_account.owner,
-            transfer_fee: get_transfer_fee(&mint1_state, pre_fee_amount_1, epoch),
+            transfer_fee: get_transfer_fee(&mint1_state, epoch, pre_fee_amount_1),
         },
     )
 }
 
 /// Calculate the fee for output amount
-pub fn get_transfer_inverse_fee<'data, S: BaseState>(
-    account_state: &StateWithExtensionsMut<'data, S>,
+pub fn get_transfer_inverse_fee<'data, S: BaseState + Pack>(
+    account_state: &StateWithExtensions<'data, S>,
     epoch: u64,
     post_fee_amount: u64,
 ) -> u64 {
@@ -139,8 +140,8 @@ pub fn get_transfer_inverse_fee<'data, S: BaseState>(
 }
 
 /// Calculate the fee for input amount
-pub fn get_transfer_fee<'data, S: BaseState>(
-    account_state: &StateWithExtensionsMut<'data, S>,
+pub fn get_transfer_fee<'data, S: BaseState + Pack>(
+    account_state: &StateWithExtensions<'data, S>,
     epoch: u64,
     pre_fee_amount: u64,
 ) -> u64 {
@@ -154,8 +155,8 @@ pub fn get_transfer_fee<'data, S: BaseState>(
     fee
 }
 
-pub fn get_account_extensions<'data, S: BaseState>(
-    account_state: &StateWithExtensionsMut<'data, S>,
+pub fn get_account_extensions<'data, S: BaseState + Pack>(
+    account_state: &StateWithExtensions<'data, S>,
 ) -> Vec<ExtensionStruct> {
     let mut extensions: Vec<ExtensionStruct> = Vec::new();
     let extension_types = account_state.get_extension_types().unwrap();
@@ -317,7 +318,7 @@ pub fn get_out_put_amount_and_remaining_accounts(
     tickarray_bitmap_extension: &TickArrayBitmapExtension,
     tick_arrays: &mut VecDeque<TickArrayState>,
 ) -> Result<(u64, VecDeque<i32>), &'static str> {
-    let (is_pool_current_tick_array, current_vaild_tick_array_start_index) = pool_state
+    let (is_pool_current_tick_array, current_valid_tick_array_start_index) = pool_state
         .get_first_initialized_tick_array(&Some(*tickarray_bitmap_extension), zero_for_one)
         .unwrap();
 
@@ -327,7 +328,7 @@ pub fn get_out_put_amount_and_remaining_accounts(
         is_pool_current_tick_array,
         pool_config.trade_fee_rate,
         input_amount,
-        current_vaild_tick_array_start_index,
+        current_valid_tick_array_start_index,
         sqrt_price_limit_x64.unwrap_or(0),
         pool_state,
         tickarray_bitmap_extension,
@@ -344,7 +345,7 @@ fn swap_compute(
     is_pool_current_tick_array: bool,
     fee: u32,
     amount_specified: u64,
-    current_vaild_tick_array_start_index: i32,
+    current_valid_tick_array_start_index: i32,
     sqrt_price_limit_x64: u128,
     pool_state: &PoolState,
     tickarray_bitmap_extension: &TickArrayBitmapExtension,
@@ -388,7 +389,7 @@ fn swap_compute(
     };
 
     let mut tick_array_current = tick_arrays.pop_front().unwrap();
-    if tick_array_current.start_tick_index != current_vaild_tick_array_start_index {
+    if tick_array_current.start_tick_index != current_valid_tick_array_start_index {
         return Result::Err("tick array start tick index does not match");
     }
     let mut tick_array_start_index_vec = VecDeque::new();
@@ -424,18 +425,18 @@ fn swap_compute(
             }
         };
         if !next_initialized_tick.is_initialized() {
-            let current_vaild_tick_array_start_index = pool_state
+            let current_valid_tick_array_start_index = pool_state
                 .next_initialized_tick_array_start_index(
                     &Some(*tickarray_bitmap_extension),
-                    current_vaild_tick_array_start_index,
+                    current_valid_tick_array_start_index,
                     zero_for_one,
                 )
                 .unwrap();
             tick_array_current = tick_arrays.pop_front().unwrap();
-            if current_vaild_tick_array_start_index.is_none() {
+            if current_valid_tick_array_start_index.is_none() {
                 return Result::Err("tick array start tick index out of range limit");
             }
-            if tick_array_current.start_tick_index != current_vaild_tick_array_start_index.unwrap()
+            if tick_array_current.start_tick_index != current_valid_tick_array_start_index.unwrap()
             {
                 return Result::Err("tick array start tick index does not match");
             }
@@ -463,7 +464,7 @@ fn swap_compute(
         } else {
             step.sqrt_price_next_x64
         };
-        let swap_step = swap_math::compute_swap_step(
+        let swap_step = swap_math::compute_swap(
             state.sqrt_price_x64,
             target_price,
             state.liquidity,
@@ -471,7 +472,9 @@ fn swap_compute(
             fee,
             is_base_input,
             zero_for_one,
-        );
+            pool_state.is_fee_on_input(zero_for_one),
+        )
+        .unwrap();
         state.sqrt_price_x64 = swap_step.sqrt_price_next_x64;
         step.amount_in = swap_step.amount_in;
         step.amount_out = swap_step.amount_out;

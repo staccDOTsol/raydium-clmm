@@ -1,8 +1,9 @@
 [workspace]
-members = [
-    "programs/*",
-    "client",
-]
+resolver = "2"
+members = ["programs/*", "client"]
+
+[workspace.metadata.cli]
+solana = "3.1.10"
 
 [profile.test]
 opt-level = 0
@@ -10,6 +11,7 @@ opt-level = 0
 [profile.release]
 lto = "fat"
 codegen-units = 1
+overflow-checks = true
 
 [profile.release.build-override]
 opt-level = 3

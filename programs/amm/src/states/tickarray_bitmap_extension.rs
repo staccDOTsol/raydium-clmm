@@ -14,7 +14,7 @@ use std::ops::BitXor;
 const EXTENSION_TICKARRAY_BITMAP_SIZE: usize = 14;
 
 #[account(zero_copy(unsafe))]
-#[repr(packed)]
+#[repr(C, packed)]
 #[derive(Debug)]
 pub struct TickArrayBitmapExtension {
     pub pool_id: Pubkey,
@@ -52,10 +52,23 @@ impl TickArrayBitmapExtension {
         .0
     }
 
+    pub fn validate_belongs_to_pool<'info>(
+        account_info: &'info AccountInfo<'info>,
+        pool_id: Pubkey,
+    ) -> Result<()> {
+        let loader = AccountLoader::<'info, TickArrayBitmapExtension>::try_from(account_info)?;
+        require_keys_eq!(
+            loader.load()?.pool_id,
+            pool_id,
+            ErrorCode::InvalidTickArrayBitmapExtensionAccount
+        );
+        Ok(())
+    }
+
     fn get_bitmap_offset(tick_index: i32, tick_spacing: u16) -> Result<usize> {
         require!(
             TickArrayState::check_is_valid_start_index(tick_index, tick_spacing),
-            ErrorCode::InvaildTickIndex
+            ErrorCode::InvalidTickIndex
         );
         Self::check_extension_boundary(tick_index, tick_spacing)?;
         let ticks_in_one_bitmap = max_tick_in_tickarray_bitmap(tick_spacing);
@@ -115,7 +128,7 @@ impl TickArrayBitmapExtension {
         let tick_array_offset_in_bitmap =
             Self::tick_array_offset_in_bitmap(tick_array_start_index, tick_spacing);
         let tick_array_bitmap = U512(tick_array_bitmap);
-        let mask = U512::one() << tick_array_offset_in_bitmap.try_into().unwrap();
+        let mask = U512::one() << tick_array_offset_in_bitmap;
         if tick_array_start_index < 0 {
             self.negative_tick_array_bitmap[offset as usize] = tick_array_bitmap.bitxor(mask).0;
         } else {
@@ -174,9 +187,7 @@ impl TickArrayBitmapExtension {
             // tick from upper to lower
             // find from highter bits to lower bits
             let offset_bit_map = U512(tickarray_bitmap)
-                << (TICK_ARRAY_BITMAP_SIZE - 1 - tick_array_offset_in_bitmap)
-                    .try_into()
-                    .unwrap();
+                << (TICK_ARRAY_BITMAP_SIZE - 1 - tick_array_offset_in_bitmap);
 
             let next_bit = if offset_bit_map.is_zero() {
                 None
@@ -195,8 +206,7 @@ impl TickArrayBitmapExtension {
         } else {
             // tick from lower to upper
             // find from lower bits to highter bits
-            let offset_bit_map =
-                U512(tickarray_bitmap) >> tick_array_offset_in_bitmap.try_into().unwrap();
+            let offset_bit_map = U512(tickarray_bitmap) >> tick_array_offset_in_bitmap;
 
             let next_bit = if offset_bit_map.is_zero() {
                 None
@@ -232,7 +242,7 @@ pub mod tick_array_bitmap_extension_test {
     use std::str::FromStr;
 
     use super::*;
-    use crate::tick_array::TICK_ARRAY_SIZE;
+    use crate::{libraries::MAX_TICK, tick_array::TICK_ARRAY_SIZE};
 
     pub fn flip_tick_array_bit_helper(
         tick_array_bitmap_extension: &mut TickArrayBitmapExtension,
@@ -246,42 +256,31 @@ pub mod tick_array_bitmap_extension_test {
         }
     }
 
-    pub struct BuildExtensionAccountInfo {
-        pub key: Pubkey,
-        pub lamports: u64,
-        pub owner: Pubkey,
-        pub data: Vec<u8>,
-    }
+    pub fn build_tick_array_bitmap_extension_info(pool: Pubkey) -> &'static AccountInfo<'static> {
+        let key = Box::leak(Box::new(
+            Pubkey::find_program_address(
+                &[POOL_TICK_ARRAY_BITMAP_SEED.as_bytes(), pool.as_ref()],
+                &crate::id(),
+            )
+            .0,
+        ));
+        let owner = Box::leak(Box::new(
+            Pubkey::from_str("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK").unwrap(),
+        ));
+        let lamports_ref: &mut u64 = Box::leak(Box::new(1_000_000_000_u64));
+        let data: &mut [u8] =
+            Box::leak(vec![0u8; TickArrayBitmapExtension::LEN].into_boxed_slice());
+        data[..8].copy_from_slice(&[60, 150, 36, 219, 97, 128, 139, 153]);
 
-    impl Default for BuildExtensionAccountInfo {
-        #[inline]
-        fn default() -> BuildExtensionAccountInfo {
-            BuildExtensionAccountInfo {
-                key: Pubkey::new_unique(),
-                lamports: 0,
-                owner: Pubkey::from_str("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK").unwrap(),
-                data: vec![0; 1832],
-            }
-        }
-    }
-
-    pub fn build_tick_array_bitmap_extension_info<'info>(
-        param: &mut BuildExtensionAccountInfo,
-    ) -> AccountInfo {
-        let disc_bytes = [60, 150, 36, 219, 97, 128, 139, 153];
-        for i in 0..8 {
-            param.data[i] = disc_bytes[i];
-        }
-        AccountInfo::new(
-            &param.key,
+        Box::leak(Box::new(AccountInfo::new(
+            key,
             false,
             true,
-            &mut param.lamports,
-            param.data.as_mut_slice(),
-            &param.owner,
+            lamports_ref,
+            data,
+            owner,
             false,
-            0,
-        )
+        )))
     }
 
     #[test]
@@ -316,6 +315,18 @@ pub mod tick_array_bitmap_extension_test {
         .unwrap();
         assert!(offset == 13);
 
+        let mut result = TickArrayBitmapExtension::get_bitmap_offset(
+            tick_spacing * TICK_ARRAY_SIZE * 7394,
+            tick_spacing_u16,
+        );
+        assert!(result.is_err());
+
+        result = TickArrayBitmapExtension::get_bitmap_offset(
+            -tick_spacing * TICK_ARRAY_SIZE * 512,
+            tick_spacing_u16,
+        );
+        assert!(result.is_err());
+
         let mut offset = TickArrayBitmapExtension::get_bitmap_offset(
             -tick_spacing * TICK_ARRAY_SIZE * 513,
             tick_spacing_u16,
@@ -343,6 +354,11 @@ pub mod tick_array_bitmap_extension_test {
         )
         .unwrap();
         assert!(offset == 13);
+        result = TickArrayBitmapExtension::get_bitmap_offset(
+            -tick_spacing * TICK_ARRAY_SIZE * 7395,
+            tick_spacing_u16,
+        );
+        assert!(result.is_err());
     }
 
     #[test]
@@ -596,5 +612,114 @@ pub mod tick_array_bitmap_extension_test {
             )
             .unwrap();
         assert!(next.0 == false);
+    }
+
+    #[test]
+    fn next_initialized_tick_array_with_all_initialized_bit_test() {
+        let tick_array_bitmap_extension = &mut TickArrayBitmapExtension::default();
+        tick_array_bitmap_extension.negative_tick_array_bitmap =
+            [[u64::max_value(); 8]; EXTENSION_TICKARRAY_BITMAP_SIZE];
+        tick_array_bitmap_extension.positive_tick_array_bitmap =
+            [[u64::max_value(); 8]; EXTENSION_TICKARRAY_BITMAP_SIZE];
+
+        for tick_spacing in [1, 10, 60] {
+            let tick_boundary = max_tick_in_tickarray_bitmap(tick_spacing);
+            let mut start_index = tick_boundary;
+            let mut expect_index;
+            let loop_count = (TickArrayState::get_array_start_index(MAX_TICK, tick_spacing)
+                - start_index)
+                / (i32::from(tick_spacing) * TICK_ARRAY_SIZE);
+            for _i in 0..loop_count {
+                expect_index = start_index + i32::from(tick_spacing) * TICK_ARRAY_SIZE;
+                let (is_found, array_start_index) = tick_array_bitmap_extension
+                    .next_initialized_tick_array_from_one_bitmap(start_index, tick_spacing, false)
+                    .unwrap();
+
+                assert_eq!(is_found, true);
+                assert_eq!(array_start_index, expect_index);
+                start_index = array_start_index;
+            }
+
+            start_index = -tick_boundary;
+            for _i in 0..loop_count {
+                expect_index = start_index - i32::from(tick_spacing) * TICK_ARRAY_SIZE;
+                let (is_found, array_start_index) = tick_array_bitmap_extension
+                    .next_initialized_tick_array_from_one_bitmap(start_index, tick_spacing, true)
+                    .unwrap();
+
+                assert_eq!(is_found, true);
+                assert_eq!(array_start_index, expect_index);
+                start_index = array_start_index;
+            }
+        }
+    }
+
+    #[test]
+    fn bitmap_extension_layout_test() {
+        use anchor_lang::Discriminator;
+
+        let pool_id = Pubkey::new_unique();
+        let mut positive_tick_array_bitmap = [[0u64; 8]; EXTENSION_TICKARRAY_BITMAP_SIZE];
+        let mut negative_tick_array_bitmap = [[0u64; 8]; EXTENSION_TICKARRAY_BITMAP_SIZE];
+
+        // serialize original data
+        let mut bitmap_extension_data = [0u8; 8 + 32 + 64 * EXTENSION_TICKARRAY_BITMAP_SIZE * 2];
+        let mut offset = 0;
+        bitmap_extension_data[offset..offset + 8]
+            .copy_from_slice(&TickArrayBitmapExtension::DISCRIMINATOR);
+        offset += 8;
+        bitmap_extension_data[offset..offset + 32].copy_from_slice(&pool_id.to_bytes());
+        offset += 32;
+
+        let mut init_data = u64::MAX;
+        for i in 0..EXTENSION_TICKARRAY_BITMAP_SIZE {
+            for j in 0..8 {
+                init_data -= 1;
+                positive_tick_array_bitmap[i][j] = init_data;
+                bitmap_extension_data[offset..offset + 8].copy_from_slice(&init_data.to_le_bytes());
+                offset += 8;
+            }
+        }
+        for i in 0..EXTENSION_TICKARRAY_BITMAP_SIZE {
+            for j in 0..8 {
+                init_data -= 1;
+                negative_tick_array_bitmap[i][j] = init_data;
+                bitmap_extension_data[offset..offset + 8].copy_from_slice(&init_data.to_le_bytes());
+                offset += 8;
+            }
+        }
+
+        // len check
+        assert_eq!(offset, bitmap_extension_data.len());
+        assert_eq!(
+            bitmap_extension_data.len(),
+            core::mem::size_of::<TickArrayBitmapExtension>() + 8
+        );
+
+        // deserialize original data
+        let unpack_data: &TickArrayBitmapExtension = bytemuck::from_bytes(
+            &bitmap_extension_data[8..core::mem::size_of::<TickArrayBitmapExtension>() + 8],
+        );
+
+        // data check
+        let unpack_pool_id = unpack_data.pool_id;
+        assert_eq!(unpack_pool_id, pool_id);
+        for i in 0..EXTENSION_TICKARRAY_BITMAP_SIZE {
+            for j in 0..8 {
+                let unpack_positive_tick_array_bitmap =
+                    unpack_data.positive_tick_array_bitmap[i][j];
+                assert_eq!(
+                    unpack_positive_tick_array_bitmap,
+                    positive_tick_array_bitmap[i][j]
+                );
+
+                let unpack_negative_tick_array_bitmap =
+                    unpack_data.negative_tick_array_bitmap[i][j];
+                assert_eq!(
+                    unpack_negative_tick_array_bitmap,
+                    negative_tick_array_bitmap[i][j]
+                );
+            }
+        }
     }
 }

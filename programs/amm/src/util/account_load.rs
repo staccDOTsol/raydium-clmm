@@ -1,8 +1,7 @@
 use anchor_lang::error::{Error, ErrorCode};
+use anchor_lang::solana_program::{account_info::AccountInfo, pubkey::Pubkey};
 use anchor_lang::{Key, Owner, Result, ToAccountInfos, ZeroCopy};
 use arrayref::array_ref;
-use solana_program::account_info::AccountInfo;
-use solana_program::pubkey::Pubkey;
 use std::cell::{Ref, RefMut};
 use std::marker::PhantomData;
 use std::mem;
@@ -30,12 +29,12 @@ impl<'info, T: ZeroCopy + Owner> AccountLoad<'info, T> {
                 .with_pubkeys((*acc_info.owner, T::owner())));
         }
         let data: &[u8] = &acc_info.try_borrow_data()?;
-        if data.len() < T::discriminator().len() {
+        if data.len() < T::DISCRIMINATOR.len() {
             return Err(ErrorCode::AccountDiscriminatorNotFound.into());
         }
         // Discriminator must match.
         let disc_bytes = array_ref![data, 0, 8];
-        if disc_bytes != &T::discriminator() {
+        if disc_bytes != &T::DISCRIMINATOR {
             return Err(ErrorCode::AccountDiscriminatorMismatch.into());
         }
 
@@ -57,7 +56,7 @@ impl<'info, T: ZeroCopy + Owner> AccountLoad<'info, T> {
 
     /// Returns a `RefMut` to the account data structure for reading or writing.
     /// Should only be called once, when the account is being initialized.
-    pub fn load_init(&self) -> Result<RefMut<T>> {
+    pub fn load_init(&self) -> Result<RefMut<'_, T>> {
         // AccountInfo api allows you to borrow mut even if the account isn't
         // writable, so add this check for a better dev experience.
         if !self.acc_info.is_writable {
@@ -75,7 +74,7 @@ impl<'info, T: ZeroCopy + Owner> AccountLoad<'info, T> {
         }
 
         // write discriminator
-        data[..8].copy_from_slice(&T::discriminator());
+        data[..8].copy_from_slice(&T::DISCRIMINATOR);
 
         Ok(RefMut::map(data, |data| {
             bytemuck::from_bytes_mut(&mut data.deref_mut()[8..mem::size_of::<T>() + 8])
@@ -95,12 +94,12 @@ impl<'info, T: ZeroCopy + Owner> AccountLoad<'info, T> {
         }
 
         let data = acc_info.try_borrow_mut_data()?;
-        if data.len() < T::discriminator().len() {
+        if data.len() < T::DISCRIMINATOR.len() {
             return Err(ErrorCode::AccountDiscriminatorNotFound.into());
         }
 
         let disc_bytes = array_ref![data, 0, 8];
-        if disc_bytes != &T::discriminator() {
+        if disc_bytes != &T::DISCRIMINATOR {
             return Err(ErrorCode::AccountDiscriminatorMismatch.into());
         }
 
@@ -110,14 +109,14 @@ impl<'info, T: ZeroCopy + Owner> AccountLoad<'info, T> {
     }
 
     /// Returns a Ref to the account data structure for reading.
-    pub fn load(&self) -> Result<Ref<T>> {
+    pub fn load(&self) -> Result<Ref<'_, T>> {
         let data = self.acc_info.try_borrow_data()?;
-        if data.len() < T::discriminator().len() {
+        if data.len() < T::DISCRIMINATOR.len() {
             return Err(ErrorCode::AccountDiscriminatorNotFound.into());
         }
 
         let disc_bytes = array_ref![data, 0, 8];
-        if disc_bytes != &T::discriminator() {
+        if disc_bytes != &T::DISCRIMINATOR {
             return Err(ErrorCode::AccountDiscriminatorMismatch.into());
         }
 
@@ -127,7 +126,7 @@ impl<'info, T: ZeroCopy + Owner> AccountLoad<'info, T> {
     }
 
     /// Returns a `RefMut` to the account data structure for reading or writing.
-    pub fn load_mut(&self) -> Result<RefMut<T>> {
+    pub fn load_mut(&self) -> Result<RefMut<'_, T>> {
         // AccountInfo api allows you to borrow mut even if the account isn't
         // writable, so add this check for a better dev experience.
         if !self.acc_info.is_writable {
@@ -135,12 +134,12 @@ impl<'info, T: ZeroCopy + Owner> AccountLoad<'info, T> {
         }
 
         let data = self.acc_info.try_borrow_mut_data()?;
-        if data.len() < T::discriminator().len() {
+        if data.len() < T::DISCRIMINATOR.len() {
             return Err(ErrorCode::AccountDiscriminatorNotFound.into());
         }
 
         let disc_bytes = array_ref![data, 0, 8];
-        if disc_bytes != &T::discriminator() {
+        if disc_bytes != &T::DISCRIMINATOR {
             return Err(ErrorCode::AccountDiscriminatorMismatch.into());
         }
 

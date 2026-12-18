@@ -3,6 +3,7 @@ use crate::states::*;
 use crate::util::transfer_from_pool_vault_to_user;
 use anchor_lang::prelude::*;
 use anchor_spl::{
+    memo::Memo,
     token::{self, Token},
     token_interface::{Mint, Token2022, TokenAccount},
 };
@@ -12,7 +13,7 @@ pub const COLLECT_REMAINING_MEMO_MSG: &'static [u8] = b"raydium_collect_remainin
 
 #[derive(Accounts)]
 pub struct CollectRemainingRewards<'info> {
-    /// The founder who init reward info in berfore
+    /// The founder who init reward info previously
     pub reward_funder: Signer<'info>,
     /// The funder's reward token account
     #[account(mut)]
@@ -21,6 +22,7 @@ pub struct CollectRemainingRewards<'info> {
     #[account(mut)]
     pub pool_state: AccountLoader<'info, PoolState>,
     /// Reward vault transfer remaining token to founder token account
+    #[account(mut)]
     pub reward_token_vault: Box<InterfaceAccount<'info, TokenAccount>>,
     /// The mint of reward token vault
     #[account(
@@ -33,11 +35,7 @@ pub struct CollectRemainingRewards<'info> {
     pub token_program_2022: Program<'info, Token2022>,
 
     /// memo program
-    /// CHECK:
-    #[account(
-        address = spl_memo::id()
-    )]
-    pub memo_program: UncheckedAccount<'info>,
+    pub memo_program: Program<'info, Memo>,
 }
 
 pub fn collect_remaining_rewards(
@@ -57,8 +55,8 @@ pub fn collect_remaining_rewards(
 
     transfer_from_pool_vault_to_user(
         &ctx.accounts.pool_state,
-        &ctx.accounts.reward_token_vault,
-        &ctx.accounts.funder_token_account,
+        &ctx.accounts.reward_token_vault.to_account_info(),
+        &ctx.accounts.funder_token_account.to_account_info(),
         Some(ctx.accounts.reward_vault_mint.clone()),
         &ctx.accounts.token_program,
         Some(ctx.accounts.token_program_2022.to_account_info()),
@@ -74,7 +72,8 @@ fn get_remaining_reward_amount(
     reward_funder: &Pubkey,
     reward_index: u8,
 ) -> Result<u64> {
-    let current_timestamp = u64::try_from(Clock::get()?.unix_timestamp).unwrap();
+    let current_timestamp =
+        u64::try_from(Clock::get()?.unix_timestamp).map_err(|_| ErrorCode::CalculateOverflow)?;
     let mut pool_state = pool_state_loader.load_mut()?;
     pool_state.update_reward_infos(current_timestamp)?;
 
@@ -87,18 +86,17 @@ fn get_remaining_reward_amount(
         reward_info.end_time,
         ErrorCode::NotApproved
     );
-    require_keys_eq!(reward_funder.key(), pool_state.owner);
+    require_keys_eq!(reward_funder.key(), reward_info.authority);
     require_keys_eq!(reward_token_vault.key(), reward_info.token_vault);
 
+    let unclaimed_reward = reward_info
+        .reward_total_emitted
+        .checked_sub(reward_info.reward_claimed)
+        .ok_or(ErrorCode::CalculateOverflow)?;
     let amount_remaining = reward_token_vault
         .amount
-        .checked_sub(
-            reward_info
-                .reward_total_emissioned
-                .checked_sub(reward_info.reward_claimed)
-                .unwrap(),
-        )
-        .unwrap();
+        .checked_sub(unclaimed_reward)
+        .ok_or(ErrorCode::CalculateOverflow)?;
 
     Ok(amount_remaining)
 }

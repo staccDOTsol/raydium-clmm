@@ -1,15 +1,15 @@
 use anchor_client::{Client, Cluster};
 use anchor_lang::prelude::AccountMeta;
 use anyhow::Result;
-use mpl_token_metadata::state::PREFIX as MPL_PREFIX;
-use solana_sdk::{
-    instruction::Instruction, pubkey::Pubkey, signature::Signer, system_program, sysvar,
-};
+use mpl_token_metadata::accounts::Metadata;
+use solana_sdk::{instruction::Instruction, pubkey::Pubkey, signature::Signer, sysvar};
+use solana_system_interface::program as system_program;
 
-use raydium_amm_v3::accounts as raydium_accounts;
-use raydium_amm_v3::instruction as raydium_instruction;
-use raydium_amm_v3::states::{
-    AMM_CONFIG_SEED, OPERATION_SEED, POOL_SEED, POOL_VAULT_SEED, POSITION_SEED, TICK_ARRAY_SEED,
+use raydium_clmm::accounts as raydium_accounts;
+use raydium_clmm::instruction as raydium_instruction;
+use raydium_clmm::states::{
+    AMM_CONFIG_SEED, OBSERVATION_SEED, OPERATION_SEED, POOL_SEED, POOL_VAULT_SEED, POSITION_SEED,
+    TICK_ARRAY_SEED,
 };
 use std::rc::Rc;
 
@@ -46,7 +46,7 @@ pub fn create_amm_config_instr(
             protocol_fee_rate,
             fund_fee_rate,
         })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -71,7 +71,7 @@ pub fn update_amm_config_instr(
         })
         .accounts(remaining_accounts)
         .args(raydium_instruction::UpdateAmmConfig { param, value })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -91,7 +91,7 @@ pub fn create_operation_account_instr(config: &ClientConfig) -> Result<Vec<Instr
             system_program: system_program::id(),
         })
         .args(raydium_instruction::CreateOperationAccount)
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -115,14 +115,13 @@ pub fn update_operation_account_instr(
             system_program: system_program::id(),
         })
         .args(raydium_instruction::UpdateOperationAccount { param, keys })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
 pub fn create_pool_instr(
     config: &ClientConfig,
     amm_config: Pubkey,
-    observation_key: Pubkey,
     token_mint_0: Pubkey,
     token_mint_1: Pubkey,
     token_program_0: Pubkey,
@@ -161,6 +160,13 @@ pub fn create_pool_instr(
         ],
         &program.id(),
     );
+    let (observation_key, __bump) = Pubkey::find_program_address(
+        &[
+            OBSERVATION_SEED.as_bytes(),
+            pool_account_key.to_bytes().as_ref(),
+        ],
+        &program.id(),
+    );
     let instructions = program
         .request()
         .accounts(raydium_accounts::CreatePool {
@@ -182,7 +188,7 @@ pub fn create_pool_instr(
             sqrt_price_x64,
             open_time,
         })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -205,7 +211,7 @@ pub fn open_position_instr(
     tick_upper_index: i32,
     tick_array_lower_start_index: i32,
     tick_array_upper_start_index: i32,
-    with_matedata: bool,
+    with_metadata: bool,
 ) -> Result<Vec<Instruction>> {
     let payer = read_keypair_file(&config.payer_path)?;
     let url = Cluster::Custom(config.http_url.clone(), config.ws_url.clone());
@@ -216,11 +222,11 @@ pub fn open_position_instr(
         spl_associated_token_account::get_associated_token_address(&program.payer(), &nft_mint_key);
     let (metadata_account_key, _bump) = Pubkey::find_program_address(
         &[
-            MPL_PREFIX.as_bytes(),
-            mpl_token_metadata::id().to_bytes().as_ref(),
+            Metadata::PREFIX,
+            mpl_token_metadata::ID.to_bytes().as_ref(),
             nft_mint_key.to_bytes().as_ref(),
         ],
-        &mpl_token_metadata::id(),
+        &mpl_token_metadata::ID,
     );
     let (protocol_position_key, __bump) = Pubkey::find_program_address(
         &[
@@ -272,7 +278,7 @@ pub fn open_position_instr(
             system_program: system_program::id(),
             token_program: spl_token::id(),
             associated_token_program: spl_associated_token_account::id(),
-            metadata_program: mpl_token_metadata::id(),
+            metadata_program: mpl_token_metadata::ID,
             token_program_2022: spl_token_2022::id(),
             vault_0_mint: token_mint_0,
             vault_1_mint: token_mint_1,
@@ -286,10 +292,111 @@ pub fn open_position_instr(
             tick_upper_index,
             tick_array_lower_start_index,
             tick_array_upper_start_index,
-            with_matedata,
+            with_metadata,
             base_flag: None,
         })
-        .instructions()?;
+        .instructions();
+    Ok(instructions)
+}
+
+pub fn open_position_with_token22_nft_instr(
+    config: &ClientConfig,
+    pool_account_key: Pubkey,
+    token_vault_0: Pubkey,
+    token_vault_1: Pubkey,
+    token_mint_0: Pubkey,
+    token_mint_1: Pubkey,
+    nft_mint_key: Pubkey,
+    nft_to_owner: Pubkey,
+    user_token_account_0: Pubkey,
+    user_token_account_1: Pubkey,
+    remaining_accounts: Vec<AccountMeta>,
+    liquidity: u128,
+    amount_0_max: u64,
+    amount_1_max: u64,
+    tick_lower_index: i32,
+    tick_upper_index: i32,
+    tick_array_lower_start_index: i32,
+    tick_array_upper_start_index: i32,
+    with_metadata: bool,
+) -> Result<Vec<Instruction>> {
+    let payer = read_keypair_file(&config.payer_path)?;
+    let url = Cluster::Custom(config.http_url.clone(), config.ws_url.clone());
+    // Client.
+    let client = Client::new(url, Rc::new(payer));
+    let program = client.program(config.raydium_v3_program)?;
+    let nft_ata_token_account =
+        spl_associated_token_account::get_associated_token_address_with_program_id(
+            &program.payer(),
+            &nft_mint_key,
+            &spl_token_2022::id(),
+        );
+    let (protocol_position_key, __bump) = Pubkey::find_program_address(
+        &[
+            POSITION_SEED.as_bytes(),
+            pool_account_key.to_bytes().as_ref(),
+            &tick_lower_index.to_be_bytes(),
+            &tick_upper_index.to_be_bytes(),
+        ],
+        &program.id(),
+    );
+    let (tick_array_lower, __bump) = Pubkey::find_program_address(
+        &[
+            TICK_ARRAY_SEED.as_bytes(),
+            pool_account_key.to_bytes().as_ref(),
+            &tick_array_lower_start_index.to_be_bytes(),
+        ],
+        &program.id(),
+    );
+    let (tick_array_upper, __bump) = Pubkey::find_program_address(
+        &[
+            TICK_ARRAY_SEED.as_bytes(),
+            pool_account_key.to_bytes().as_ref(),
+            &tick_array_upper_start_index.to_be_bytes(),
+        ],
+        &program.id(),
+    );
+    let (personal_position_key, __bump) = Pubkey::find_program_address(
+        &[POSITION_SEED.as_bytes(), nft_mint_key.to_bytes().as_ref()],
+        &program.id(),
+    );
+    let instructions = program
+        .request()
+        .accounts(raydium_accounts::OpenPositionWithToken22Nft {
+            payer: program.payer(),
+            position_nft_owner: nft_to_owner,
+            position_nft_mint: nft_mint_key,
+            position_nft_account: nft_ata_token_account,
+            pool_state: pool_account_key,
+            protocol_position: protocol_position_key,
+            tick_array_lower,
+            tick_array_upper,
+            personal_position: personal_position_key,
+            token_account_0: user_token_account_0,
+            token_account_1: user_token_account_1,
+            token_vault_0,
+            token_vault_1,
+            rent: sysvar::rent::id(),
+            system_program: system_program::id(),
+            token_program: spl_token::id(),
+            associated_token_program: spl_associated_token_account::id(),
+            token_program_2022: spl_token_2022::id(),
+            vault_0_mint: token_mint_0,
+            vault_1_mint: token_mint_1,
+        })
+        .accounts(remaining_accounts)
+        .args(raydium_instruction::OpenPositionWithToken22Nft {
+            liquidity,
+            amount_0_max,
+            amount_1_max,
+            tick_lower_index,
+            tick_upper_index,
+            tick_array_lower_start_index,
+            tick_array_upper_start_index,
+            with_metadata,
+            base_flag: None,
+        })
+        .instructions();
     Ok(instructions)
 }
 
@@ -301,6 +408,7 @@ pub fn increase_liquidity_instr(
     token_mint_0: Pubkey,
     token_mint_1: Pubkey,
     nft_mint_key: Pubkey,
+    nft_token_key: Pubkey,
     user_token_account_0: Pubkey,
     user_token_account_1: Pubkey,
     remaining_accounts: Vec<AccountMeta>,
@@ -317,8 +425,6 @@ pub fn increase_liquidity_instr(
     // Client.
     let client = Client::new(url, Rc::new(payer));
     let program = client.program(config.raydium_v3_program)?;
-    let nft_ata_token_account =
-        spl_associated_token_account::get_associated_token_address(&program.payer(), &nft_mint_key);
     let (tick_array_lower, __bump) = Pubkey::find_program_address(
         &[
             TICK_ARRAY_SEED.as_bytes(),
@@ -353,7 +459,7 @@ pub fn increase_liquidity_instr(
         .request()
         .accounts(raydium_accounts::IncreaseLiquidityV2 {
             nft_owner: program.payer(),
-            nft_account: nft_ata_token_account,
+            nft_account: nft_token_key,
             pool_state: pool_account_key,
             protocol_position: protocol_position_key,
             personal_position: personal_position_key,
@@ -375,7 +481,7 @@ pub fn increase_liquidity_instr(
             amount_1_max,
             base_flag: None,
         })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -387,6 +493,7 @@ pub fn decrease_liquidity_instr(
     token_mint_0: Pubkey,
     token_mint_1: Pubkey,
     nft_mint_key: Pubkey,
+    nft_token_key: Pubkey,
     user_token_account_0: Pubkey,
     user_token_account_1: Pubkey,
     remaining_accounts: Vec<AccountMeta>,
@@ -403,8 +510,6 @@ pub fn decrease_liquidity_instr(
     // Client.
     let client = Client::new(url, Rc::new(payer));
     let program = client.program(config.raydium_v3_program)?;
-    let nft_ata_token_account =
-        spl_associated_token_account::get_associated_token_address(&program.payer(), &nft_mint_key);
     let (personal_position_key, __bump) = Pubkey::find_program_address(
         &[POSITION_SEED.as_bytes(), nft_mint_key.to_bytes().as_ref()],
         &program.id(),
@@ -438,7 +543,7 @@ pub fn decrease_liquidity_instr(
         .request()
         .accounts(raydium_accounts::DecreaseLiquidityV2 {
             nft_owner: program.payer(),
-            nft_account: nft_ata_token_account,
+            nft_account: nft_token_key,
             personal_position: personal_position_key,
             pool_state: pool_account_key,
             protocol_position: protocol_position_key,
@@ -460,21 +565,21 @@ pub fn decrease_liquidity_instr(
             amount_0_min,
             amount_1_min,
         })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
 pub fn close_personal_position_instr(
     config: &ClientConfig,
     nft_mint_key: Pubkey,
+    nft_token_key: Pubkey,
+    nft_token_program: Pubkey,
 ) -> Result<Vec<Instruction>> {
     let payer = read_keypair_file(&config.payer_path)?;
     let url = Cluster::Custom(config.http_url.clone(), config.ws_url.clone());
     // Client.
     let client = Client::new(url, Rc::new(payer));
     let program = client.program(config.raydium_v3_program)?;
-    let nft_ata_token_account =
-        spl_associated_token_account::get_associated_token_address(&program.payer(), &nft_mint_key);
     let (personal_position_key, __bump) = Pubkey::find_program_address(
         &[POSITION_SEED.as_bytes(), nft_mint_key.to_bytes().as_ref()],
         &program.id(),
@@ -484,13 +589,13 @@ pub fn close_personal_position_instr(
         .accounts(raydium_accounts::ClosePosition {
             nft_owner: program.payer(),
             position_nft_mint: nft_mint_key,
-            position_nft_account: nft_ata_token_account,
+            position_nft_account: nft_token_key,
             personal_position: personal_position_key,
             system_program: system_program::id(),
-            token_program: spl_token::id(),
+            token_program: nft_token_program,
         })
         .args(raydium_instruction::ClosePosition)
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -536,7 +641,7 @@ pub fn swap_instr(
             sqrt_price_limit_x64: sqrt_price_limit_x64.unwrap_or(0u128),
             is_base_input,
         })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -586,7 +691,7 @@ pub fn swap_v2_instr(
             sqrt_price_limit_x64: sqrt_price_limit_x64.unwrap_or(0u128),
             is_base_input,
         })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -624,13 +729,13 @@ pub fn initialize_reward_instr(
             rent: sysvar::rent::id(),
         })
         .args(raydium_instruction::InitializeReward {
-            param: raydium_amm_v3::instructions::InitializeRewardParam {
+            param: raydium_clmm::instructions::InitializeRewardParam {
                 open_time,
                 end_time,
                 emissions_per_second_x64,
             },
         })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -675,7 +780,7 @@ pub fn set_reward_params_instr(
             open_time,
             end_time,
         })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }
 
@@ -703,6 +808,6 @@ pub fn transfer_reward_owner(
             pool_state: pool_account_key,
         })
         .args(raydium_instruction::TransferRewardOwner { new_owner })
-        .instructions()?;
+        .instructions();
     Ok(instructions)
 }

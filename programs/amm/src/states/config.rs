@@ -5,6 +5,8 @@ pub const AMM_CONFIG_SEED: &str = "amm_config";
 
 pub const FEE_RATE_DENOMINATOR_VALUE: u32 = 1_000_000;
 
+pub const MAX_TICK_SPACING: u16 = 1000;
+
 /// Holds the current owner of the factory
 #[account]
 #[derive(Default, Debug)]
@@ -24,12 +26,13 @@ pub struct AmmConfig {
     pub fund_fee_rate: u32,
     // padding space for upgrade
     pub padding_u32: u32,
+    /// The fund owner
     pub fund_owner: Pubkey,
     pub padding: [u64; 3],
 }
 
 impl AmmConfig {
-    pub const LEN: usize = 8 + 1 + 2 + 32 + 4 + 4 + 2 + 64;
+    pub const LEN: usize = 8 + 1 + 2 + 32 + 4 + 4 + 2 + 4 + 4 + 32 + 8 * 3;
 
     pub fn is_authorized<'info>(
         &self,
@@ -49,7 +52,6 @@ impl AmmConfig {
 #[cfg_attr(feature = "client", derive(Debug))]
 pub struct ConfigChangeEvent {
     pub index: u16,
-    #[index]
     pub owner: Pubkey,
     pub protocol_fee_rate: u32,
     pub trade_fee_rate: u32,

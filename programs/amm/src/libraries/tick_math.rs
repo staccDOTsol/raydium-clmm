@@ -1,11 +1,17 @@
-use crate::{error::ErrorCode, libraries::big_num::U128};
+use crate::{
+    error::ErrorCode,
+    libraries::{
+        big_num::{U128, U256},
+        fixed_point_64, Downcast256,
+    },
+};
 
-use anchor_lang::require;
+use anchor_lang::prelude::*;
 
 /// The minimum tick
 pub const MIN_TICK: i32 = -443636;
-/// The minimum tick
-pub const MAX_TICK: i32 = -MIN_TICK;
+/// The maximum tick
+pub const MAX_TICK: i32 = 443636;
 
 /// The minimum value that can be returned from #get_sqrt_price_at_tick. Equivalent to get_sqrt_price_at_tick(MIN_TICK)
 pub const MIN_SQRT_PRICE_X64: u128 = 4295048016;
@@ -28,9 +34,12 @@ const BIT_PRECISION: u32 = 16;
 /// # Arguments
 /// * `tick` - Price tick
 ///
-pub fn get_sqrt_price_at_tick(tick: i32) -> Result<u128, anchor_lang::error::Error> {
-    let abs_tick = tick.abs() as u32;
-    require!(abs_tick <= MAX_TICK as u32, ErrorCode::TickUpperOverflow);
+pub fn get_sqrt_price_at_tick(tick: i32) -> Result<u128> {
+    require!(
+        tick >= MIN_TICK && tick <= MAX_TICK,
+        ErrorCode::TickUpperOverflow
+    );
+    let abs_tick = tick.unsigned_abs();
 
     // i = 0
     let mut ratio = if abs_tick & 0x1 != 0 {
@@ -121,10 +130,10 @@ pub fn get_sqrt_price_at_tick(tick: i32) -> Result<u128, anchor_lang::error::Err
 }
 
 /// Calculates the greatest tick value such that get_sqrt_price_at_tick(tick) <= ratio
-/// Throws if sqrt_price_x64 < MIN_SQRT_RATIO or sqrt_price_x64 > MAX_SQRT_RATIO
+/// Throws if sqrt_price_x64 < MIN_SQRT_PRICE_X64 or sqrt_price_x64 >= MAX_SQRT_PRICE_X64
 ///
 /// Formula: `i = log base(√1.0001) (√P)`
-pub fn get_tick_at_sqrt_price(sqrt_price_x64: u128) -> Result<i32, anchor_lang::error::Error> {
+pub fn get_tick_at_sqrt_price(sqrt_price_x64: u128) -> Result<i32> {
     // second inequality must be < because the price can never reach the price at the max tick
     require!(
         sqrt_price_x64 >= MIN_SQRT_PRICE_X64 && sqrt_price_x64 < MAX_SQRT_PRICE_X64,
@@ -161,25 +170,44 @@ pub fn get_tick_at_sqrt_price(sqrt_price_x64: u128) -> Result<i32, anchor_lang::
     let log2p_fraction_x32 = log2p_fraction_x64 >> 32;
     let log2p_x32 = log2p_integer_x32 + log2p_fraction_x32;
 
-    // 14 bit refinement gives an error margin of 2^-14 / log2 (√1.0001) = 0.8461 < 1
-    // Since tick is a decimal, an error under 1 is acceptable
+    // BIT_PRECISION-bit refinement (16-bit by default) gives an error margin of
+    // 2^-BIT_PRECISION / log2 (√1.0001) < 1. Since tick is an integer, an error under 1 is acceptable
 
-    // Change of base rule: multiply with 2^16 / log2 (√1.0001)
+    // Change of base rule: multiply with 2^32 / log2 (√1.0001)
     let log_sqrt_10001_x64 = log2p_x32 * 59543866431248i128;
 
     // tick - 0.01
     let tick_low = ((log_sqrt_10001_x64 - 184467440737095516i128) >> 64) as i32;
 
-    // tick + (2^-14 / log2(√1.001)) + 0.01
+    // tick + (2^-14 / log2(√1.0001)) + 0.01
     let tick_high = ((log_sqrt_10001_x64 + 15793534762490258745i128) >> 64) as i32;
 
-    Ok(if tick_low == tick_high {
-        tick_low
-    } else if get_sqrt_price_at_tick(tick_high).unwrap() <= sqrt_price_x64 {
-        tick_high
+    if tick_low == tick_high {
+        Ok(tick_low)
+    } else if get_sqrt_price_at_tick(tick_high)? <= sqrt_price_x64 {
+        Ok(tick_high)
     } else {
-        tick_low
-    })
+        Ok(tick_low)
+    }
+}
+
+/// Returns the price at the specified tick as a U128 fixed-point value.
+pub fn get_price_at_tick(tick: i32, round_up: bool) -> Result<U128> {
+    get_price_from_sqrt_price(get_sqrt_price_at_tick(tick)?, round_up)
+}
+
+/// Converts a sqrt price (Q64.64) to its price (Q64.64): price_x64 = sqrt_price^2 / Q64.
+pub fn get_price_from_sqrt_price(sqrt_price_x64: u128, round_up: bool) -> Result<U128> {
+    let sqrt_price = U256::from(sqrt_price_x64);
+    let mut prod = sqrt_price * sqrt_price;
+    if round_up {
+        prod += U256::from(fixed_point_64::Q64 - 1);
+    }
+    let price = prod >> fixed_point_64::RESOLUTION;
+    if price > U256::from(u128::MAX) {
+        return err!(ErrorCode::CalculateOverflow);
+    }
+    Ok(price.as_u128())
 }
 
 #[cfg(test)]
@@ -281,17 +309,6 @@ mod tick_math_test {
             }
 
             #[test]
-            fn tick_and_sqrt_price_symmetry_test (
-                tick in MIN_TICK..MAX_TICK
-            ) {
-
-                let sqrt_price_x64 = get_sqrt_price_at_tick(tick).unwrap();
-                let resolved_tick = get_tick_at_sqrt_price(sqrt_price_x64).unwrap();
-                assert!(resolved_tick == tick);
-            }
-
-
-            #[test]
             fn get_sqrt_price_at_tick_is_sequence_test (
                 tick in MIN_TICK+1..MAX_TICK
             ) {
@@ -310,6 +327,15 @@ mod tick_math_test {
                 let last_tick = get_tick_at_sqrt_price(sqrt_price - 10).unwrap();
                 assert!(last_tick <= tick);
             }
+        }
+    }
+
+    #[test]
+    fn tick_sqrt_price_roundtrip_exhaustive() {
+        for tick in MIN_TICK..MAX_TICK {
+            let price = get_sqrt_price_at_tick(tick).unwrap();
+            let resolved = get_tick_at_sqrt_price(price).unwrap();
+            assert_eq!(resolved, tick, "round-trip broke at tick {tick}");
         }
     }
 }

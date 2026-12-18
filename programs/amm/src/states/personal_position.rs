@@ -1,4 +1,7 @@
-use crate::libraries::{big_num::U256, fixed_point_64, full_math::MulDiv};
+use super::POSITION_SEED;
+use crate::error::ErrorCode;
+use crate::instructions::calculate_latest_token_fees;
+use crate::libraries::{big_num::U128, fixed_point_64, full_math::MulDiv};
 use crate::pool::REWARD_NUM;
 use anchor_lang::prelude::*;
 
@@ -6,7 +9,7 @@ use anchor_lang::prelude::*;
 #[derive(Default, Debug)]
 pub struct PersonalPositionState {
     /// Bump to identify PDA
-    pub bump: u8,
+    pub bump: [u8; 1],
 
     /// Mint address of the tokenized position
     pub nft_mint: Pubkey,
@@ -37,18 +40,128 @@ pub struct PersonalPositionState {
 
     // Position reward info
     pub reward_infos: [PositionRewardInfo; REWARD_NUM],
+    // account update recent epoch
+    pub recent_epoch: u64,
     // Unused bytes for future upgrades.
-    pub padding: [u64; 8],
+    pub padding: [u64; 7],
 }
 
 impl PersonalPositionState {
     pub const LEN: usize =
         8 + 1 + 32 + 32 + 4 + 4 + 16 + 16 + 16 + 8 + 8 + PositionRewardInfo::LEN * REWARD_NUM + 64;
 
-    pub fn update_rewards(
+    pub fn seeds(&self) -> [&[u8]; 3] {
+        [
+            &POSITION_SEED.as_bytes(),
+            self.nft_mint.as_ref(),
+            self.bump.as_ref(),
+        ]
+    }
+
+    pub fn initialize(
+        &mut self,
+        bump: u8,
+        nft_mint: Pubkey,
+        pool_id: Pubkey,
+        tick_lower_index: i32,
+        tick_upper_index: i32,
+        liquidity: u128,
+        fee_growth_inside_0_x64: u128,
+        fee_growth_inside_1_x64: u128,
+        reward_growths_inside: [u128; REWARD_NUM],
+        recent_epoch: u64,
+    ) -> Result<()> {
+        self.bump = [bump];
+        self.nft_mint = nft_mint;
+        self.pool_id = pool_id;
+        self.tick_lower_index = tick_lower_index;
+        self.tick_upper_index = tick_upper_index;
+        self.fee_growth_inside_0_last_x64 = fee_growth_inside_0_x64;
+        self.fee_growth_inside_1_last_x64 = fee_growth_inside_1_x64;
+        self.token_fees_owed_0 = 0;
+        self.token_fees_owed_1 = 0;
+        // update rewards, must update before update liquidity
+        self.update_rewards(reward_growths_inside, false, recent_epoch)?;
+        self.liquidity = liquidity;
+        self.padding = [0; 7];
+        Ok(())
+    }
+
+    pub fn increase_liquidity(
+        &mut self,
+        liquidity_delta: u128,
+        fee_growth_inside_0_x64_latest: u128,
+        fee_growth_inside_1_x64_latest: u128,
+        reward_growths_inside_latest: [u128; REWARD_NUM],
+        recent_epoch: u64,
+    ) -> Result<()> {
+        self.update_fee_and_reward(
+            fee_growth_inside_0_x64_latest,
+            fee_growth_inside_1_x64_latest,
+            reward_growths_inside_latest,
+            recent_epoch,
+        )?;
+        self.liquidity = self
+            .liquidity
+            .checked_add(liquidity_delta)
+            .ok_or(ErrorCode::CalculateOverflow)?;
+        Ok(())
+    }
+
+    pub fn decrease_liquidity(
+        &mut self,
+        liquidity_delta: u128,
+        fee_growth_inside_0_x64_latest: u128,
+        fee_growth_inside_1_x64_latest: u128,
+        reward_growths_inside_latest: [u128; REWARD_NUM],
+        recent_epoch: u64,
+    ) -> Result<()> {
+        self.update_fee_and_reward(
+            fee_growth_inside_0_x64_latest,
+            fee_growth_inside_1_x64_latest,
+            reward_growths_inside_latest,
+            recent_epoch,
+        )?;
+        self.liquidity = self
+            .liquidity
+            .checked_sub(liquidity_delta)
+            .ok_or(ErrorCode::CalculateOverflow)?;
+        Ok(())
+    }
+    fn update_fee_and_reward(
+        &mut self,
+        fee_growth_inside_0_x64_latest: u128,
+        fee_growth_inside_1_x64_latest: u128,
+        reward_growths_inside_latest: [u128; REWARD_NUM],
+        recent_epoch: u64,
+    ) -> Result<()> {
+        self.token_fees_owed_0 = calculate_latest_token_fees(
+            self.token_fees_owed_0,
+            self.fee_growth_inside_0_last_x64,
+            fee_growth_inside_0_x64_latest,
+            self.liquidity,
+        )?;
+        self.token_fees_owed_1 = calculate_latest_token_fees(
+            self.token_fees_owed_1,
+            self.fee_growth_inside_1_last_x64,
+            fee_growth_inside_1_x64_latest,
+            self.liquidity,
+        )?;
+
+        self.fee_growth_inside_0_last_x64 = fee_growth_inside_0_x64_latest;
+        self.fee_growth_inside_1_last_x64 = fee_growth_inside_1_x64_latest;
+
+        // update rewards, must update before increase liquidity
+        self.update_rewards(reward_growths_inside_latest, true, recent_epoch)?;
+
+        Ok(())
+    }
+
+    fn update_rewards(
         &mut self,
         reward_growths_inside: [u128; REWARD_NUM],
         add_delta: bool,
+        recent_epoch: u64,
     ) -> Result<()> {
         for i in 0..REWARD_NUM {
             let reward_growth_inside = reward_growths_inside[i];
@@ -61,22 +174,23 @@ impl PersonalPositionState {
                 let reward_growth_delta =
                     reward_growth_inside.wrapping_sub(curr_reward_info.growth_inside_last_x64);
 
-                let amount_owed_delta = U256::from(reward_growth_delta)
-                    .mul_div_floor(U256::from(self.liquidity), U256::from(fixed_point_64::Q64))
-                    .unwrap()
+                let amount_owed_delta = U128::from(reward_growth_delta)
+                    .mul_div_floor(U128::from(self.liquidity), U128::from(fixed_point_64::Q64))
+                    .unwrap_or(U128::zero())
                     .to_underflow_u64();
 
                 // Overflows not allowed. Must collect rewards owed before overflow.
                 self.reward_infos[i].reward_amount_owed = curr_reward_info
                     .reward_amount_owed
                     .checked_add(amount_owed_delta)
-                    .unwrap();
+                    .ok_or(ErrorCode::CalculateOverflow)?;
 
                 #[cfg(feature = "enable-log")]
                 msg!("update personal reward, index:{}, owed_before:{:?}, amount_owed_delta:{}, owed_after:{}, reward_growth_delta:{}, self.liquidity:{}", i, curr_reward_info.reward_amount_owed,amount_owed_delta, self.reward_infos[i].reward_amount_owed,reward_growth_delta,self.liquidity );
             }
             self.reward_infos[i].growth_inside_last_x64 = reward_growth_inside;
         }
+        self.recent_epoch = recent_epoch;
         Ok(())
     }
 }
@@ -97,7 +211,6 @@ impl PositionRewardInfo {
 #[cfg_attr(feature = "client", derive(Debug))]
 pub struct CreatePersonalPositionEvent {
     /// The pool for which liquidity was added
-    #[index]
     pub pool_state: Pubkey,
 
     /// The address that create the position
@@ -107,11 +220,9 @@ pub struct CreatePersonalPositionEvent {
     pub nft_owner: Pubkey,
 
     /// The lower tick of the position
-    #[index]
     pub tick_lower_index: i32,
 
     /// The upper tick of the position
-    #[index]
     pub tick_upper_index: i32,
 
     /// The amount of liquidity minted to the position range
@@ -135,7 +246,6 @@ pub struct CreatePersonalPositionEvent {
 #[cfg_attr(feature = "client", derive(Debug))]
 pub struct IncreaseLiquidityEvent {
     /// The ID of the token for which liquidity was increased
-    #[index]
     pub position_nft_mint: Pubkey,
 
     /// The amount by which liquidity for the NFT position was increased
@@ -207,7 +317,6 @@ pub struct LiquidityCalculateEvent {
 #[cfg_attr(feature = "client", derive(Debug))]
 pub struct CollectPersonalFeeEvent {
     /// The ID of the token for which underlying tokens were collected
-    #[index]
     pub position_nft_mint: Pubkey,
 
     /// The token account that received the collected token_0 tokens

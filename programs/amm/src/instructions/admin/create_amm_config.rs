@@ -9,7 +9,7 @@ pub struct CreateAmmConfig<'info> {
     /// Address to be set as protocol owner.
     #[account(
         mut,
-        address = crate::admin::id() @ ErrorCode::NotApproved
+        address = crate::admin::ID @ ErrorCode::NotApproved
     )]
     pub owner: Signer<'info>,
 
@@ -37,21 +37,28 @@ pub fn create_amm_config(
     protocol_fee_rate: u32,
     fund_fee_rate: u32,
 ) -> Result<()> {
+    require_gt!(FEE_RATE_DENOMINATOR_VALUE, trade_fee_rate);
+    require_gte!(
+        FEE_RATE_DENOMINATOR_VALUE,
+        fund_fee_rate + protocol_fee_rate
+    );
+    require_gte!(MAX_TICK_SPACING, tick_spacing);
     let amm_config = ctx.accounts.amm_config.deref_mut();
-    amm_config.owner = ctx.accounts.owner.key();
+    amm_config.owner = crate::protocol_fee_owner::ID;
     amm_config.bump = ctx.bumps.amm_config;
     amm_config.index = index;
     amm_config.trade_fee_rate = trade_fee_rate;
     amm_config.protocol_fee_rate = protocol_fee_rate;
     amm_config.tick_spacing = tick_spacing;
     amm_config.fund_fee_rate = fund_fee_rate;
-    amm_config.fund_owner = ctx.accounts.owner.key();
+    amm_config.padding_u32 = 0;
+    amm_config.fund_owner = crate::fund_fee_owner::ID;
 
     emit!(ConfigChangeEvent {
         index: amm_config.index,
         owner: ctx.accounts.owner.key(),
-        protocol_fee_rate: amm_config.protocol_fee_rate,
         trade_fee_rate: amm_config.trade_fee_rate,
+        protocol_fee_rate: amm_config.protocol_fee_rate,
         tick_spacing: amm_config.tick_spacing,
         fund_fee_rate: amm_config.fund_fee_rate,
         fund_owner: amm_config.fund_owner,

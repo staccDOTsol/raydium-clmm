@@ -1,17 +1,17 @@
 
-.anchor
+.*/
 .DS_Store
 target
 KeyPairs
 *.json
+!package.json
+!tsconfig.json
 client/target
 **/*.rs.bk
 node_modules
-tests/dist
 test-ledger
-Cargo.lock
 yarn.lock
 Makefile
-sdk/node_modules
-sdk/tools
 programs/amm/proptest-regressions
+runbooks
+txtx.yml

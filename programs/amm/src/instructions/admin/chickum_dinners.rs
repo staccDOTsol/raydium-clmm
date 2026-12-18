@@ -1,7 +1,7 @@
 use crate::error::ErrorCode;
 use crate::states::*;
 use anchor_lang::prelude::*;
-use switchboard_solana::FunctionAccountData;
+use crate::switchboard::FunctionAccountData;
 use std::str::FromStr;
 #[derive(Accounts)]
 pub struct ChickumDinners<'info> {

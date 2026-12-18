@@ -24,3 +24,27 @@ pub use update_pool_status::*;
 
 pub mod chickum_dinners;
 pub use chickum_dinners::*;
+
+pub mod create_support_mint_associated;
+pub use create_support_mint_associated::*;
+
+pub mod close_protocol_position;
+pub use close_protocol_position::*;
+
+pub mod create_dynamic_fee_config;
+pub use create_dynamic_fee_config::*;
+
+pub mod update_dynamic_fee_config;
+pub use update_dynamic_fee_config::*;
+
+pub mod create_permission_pda;
+pub use create_permission_pda::*;
+
+pub mod close_permission_pda;
+pub use close_permission_pda::*;
+
+pub mod close_support_mint_associated;
+pub use close_support_mint_associated::*;
+
+pub mod collect_excess_lamports;
+pub use collect_excess_lamports::*;

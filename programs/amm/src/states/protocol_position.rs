@@ -1,6 +1,7 @@
 use crate::libraries::tick_math;
 use crate::libraries::{big_num::U128, full_math::MulDiv};
 use crate::pool::REWARD_NUM;
+use crate::util::get_recent_epoch;
 use crate::{
     error::ErrorCode,
     libraries::{fixed_point_64, liquidity_math},
@@ -43,8 +44,10 @@ pub struct ProtocolPositionState {
 
     /// The reward growth per unit of liquidity as of the last update to liquidity
     pub reward_growth_inside: [u128; REWARD_NUM], // 24
+    // account update recent epoch
+    pub recent_epoch: u64,
     // Unused bytes for future upgrades.
-    pub padding: [u64; 8],
+    pub padding: [u64; 7],
 }
 
 impl ProtocolPositionState {
@@ -59,6 +62,9 @@ impl ProtocolPositionState {
         fee_growth_inside_1_x64: u128,
         reward_growths_inside: [u128; REWARD_NUM],
     ) -> Result<()> {
+        if self.liquidity == 0 && liquidity_delta == 0 {
+            return Ok(());
+        }
         require!(
             tick_lower_index >= tick_math::MIN_TICK && tick_lower_index <= tick_math::MAX_TICK,
             ErrorCode::TickLowerOverflow
@@ -67,36 +73,33 @@ impl ProtocolPositionState {
             tick_upper_index >= tick_math::MIN_TICK && tick_upper_index <= tick_math::MAX_TICK,
             ErrorCode::TickUpperOverflow
         );
-        let liquidity_next = if liquidity_delta == 0 {
-            require_gt!(self.liquidity, 0, ErrorCode::InvaildLiquidity);
-            self.liquidity
-        } else {
-            liquidity_math::add_delta(self.liquidity, liquidity_delta)?
-        };
-
         // calculate accumulated Fees
         let tokens_owed_0 =
-            U128::from(fee_growth_inside_0_x64.saturating_sub(self.fee_growth_inside_0_last_x64))
+            U128::from(fee_growth_inside_0_x64.wrapping_sub(self.fee_growth_inside_0_last_x64))
                 .mul_div_floor(U128::from(self.liquidity), U128::from(fixed_point_64::Q64))
-                .unwrap()
+                .ok_or(ErrorCode::CalculateOverflow)?
                 .to_underflow_u64();
         let tokens_owed_1 =
-            U128::from(fee_growth_inside_1_x64.saturating_sub(self.fee_growth_inside_1_last_x64))
+            U128::from(fee_growth_inside_1_x64.wrapping_sub(self.fee_growth_inside_1_last_x64))
                 .mul_div_floor(U128::from(self.liquidity), U128::from(fixed_point_64::Q64))
-                .unwrap()
+                .ok_or(ErrorCode::CalculateOverflow)?
                 .to_underflow_u64();
 
-        // Update the position
-        if liquidity_delta != 0 {
-            self.liquidity = liquidity_next;
-        }
+        // Update the position liquidity
+        self.liquidity = liquidity_math::add_delta(self.liquidity, liquidity_delta)?;
         self.fee_growth_inside_0_last_x64 = fee_growth_inside_0_x64;
         self.fee_growth_inside_1_last_x64 = fee_growth_inside_1_x64;
         self.tick_lower_index = tick_lower_index;
         self.tick_upper_index = tick_upper_index;
         if tokens_owed_0 > 0 || tokens_owed_1 > 0 {
-            self.token_fees_owed_0 = self.token_fees_owed_0.checked_add(tokens_owed_0).unwrap();
-            self.token_fees_owed_1 = self.token_fees_owed_1.checked_add(tokens_owed_1).unwrap();
+            self.token_fees_owed_0 = self
+                .token_fees_owed_0
+                .checked_add(tokens_owed_0)
+                .ok_or(ErrorCode::CalculateOverflow)?;
+            self.token_fees_owed_1 = self
+                .token_fees_owed_1
+                .checked_add(tokens_owed_1)
+                .ok_or(ErrorCode::CalculateOverflow)?;
         }
         #[cfg(feature = "enable-log")]
         msg!(
@@ -104,6 +107,7 @@ impl ProtocolPositionState {
             reward_growths_inside
         );
         self.update_reward_growths_inside(reward_growths_inside);
+        self.recent_epoch = get_recent_epoch()?;
         Ok(())
     }
 

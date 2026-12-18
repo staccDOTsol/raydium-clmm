@@ -5,11 +5,11 @@ use anyhow::{format_err, Result};
 use arrayref::array_ref;
 use clap::Parser;
 use configparser::ini::Ini;
-use rand::rngs::OsRng;
 use solana_account_decoder::{
     parse_token::{TokenAccountType, UiAccountState},
     UiAccountData, UiAccountEncoding,
 };
+use rand::rngs::OsRng;
 use rand::prelude::SliceRandom;
 use rand::thread_rng;
 use solana_client::{
@@ -18,8 +18,15 @@ use solana_client::{
     rpc_filter::{Memcmp, RpcFilterType},
     rpc_request::TokenAccountsFilter,
 };
+use solana_commitment_config::CommitmentConfig;
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_sdk::{
-    commitment_config::CommitmentConfig, compute_budget::ComputeBudgetInstruction, instruction::Instruction, message::Message, program_pack::Pack, pubkey::Pubkey, signature::{Keypair, Signature, Signer}, transaction::Transaction
+    instruction::Instruction,
+    message::Message,
+    program_pack::Pack,
+    pubkey::Pubkey,
+    signature::{Keypair, Signature, Signer},
+    transaction::Transaction,
 };
 use solana_transaction_status::UiTransactionEncoding;
 use std::path::Path;
@@ -34,17 +41,19 @@ use instructions::events_instructions_parse::*;
 use instructions::rpc::*;
 use instructions::token_instructions::*;
 use instructions::utils::*;
-use raydium_amm_v3::{
-    libraries::{fixed_point_64, liquidity_math, tick_math},
-    states::{PoolState, TickArrayBitmapExtension, TickArrayState, POOL_TICK_ARRAY_BITMAP_SEED},
-};
 use spl_associated_token_account::get_associated_token_address;
 use spl_token_2022::{
-    extension::StateWithExtensionsMut,
+    extension::StateWithExtensions,
     state::Mint,
     state::{Account, AccountState},
 };
 use spl_token_client::token::ExtensionInitializationParams;
+use {
+    raydium_clmm::libraries::{self, fixed_point_64, liquidity_math, tick_math},
+    raydium_clmm::states::{
+        self, PoolState, TickArrayBitmapExtension, TickArrayState, POOL_TICK_ARRAY_BITMAP_SEED,
+    },
+};
 
 use crate::instructions::utils;
 #[derive(Clone, Debug, PartialEq)]
@@ -115,7 +124,7 @@ fn load_cfg(client_config: &String) -> Result<ClientConfig> {
 
     let (amm_config_key, __bump) = Pubkey::find_program_address(
         &[
-            raydium_amm_v3::states::AMM_CONFIG_SEED.as_bytes(),
+            states::AMM_CONFIG_SEED.as_bytes(),
             &amm_config_index.to_be_bytes(),
         ],
         &raydium_v3_program,
@@ -130,7 +139,7 @@ fn load_cfg(client_config: &String) -> Result<ClientConfig> {
         Some(
             Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::POOL_SEED.as_bytes(),
+                    states::POOL_SEED.as_bytes(),
                     amm_config_key.to_bytes().as_ref(),
                     mint0.unwrap().to_bytes().as_ref(),
                     mint1.unwrap().to_bytes().as_ref(),
@@ -191,16 +200,16 @@ fn load_cur_and_next_five_tick_array(
     tickarray_bitmap_extension: &TickArrayBitmapExtension,
     zero_for_one: bool,
 ) -> VecDeque<TickArrayState> {
-    let (_, mut current_vaild_tick_array_start_index) = pool_state
+    let (_, mut current_valid_tick_array_start_index) = pool_state
         .get_first_initialized_tick_array(&Some(*tickarray_bitmap_extension), zero_for_one)
         .unwrap();
     let mut tick_array_keys = Vec::new();
     tick_array_keys.push(
         Pubkey::find_program_address(
             &[
-                raydium_amm_v3::states::TICK_ARRAY_SEED.as_bytes(),
+                states::TICK_ARRAY_SEED.as_bytes(),
                 pool_config.pool_id_account.unwrap().to_bytes().as_ref(),
-                &current_vaild_tick_array_start_index.to_be_bytes(),
+                &current_valid_tick_array_start_index.to_be_bytes(),
             ],
             &pool_config.raydium_v3_program,
         )
@@ -211,20 +220,20 @@ fn load_cur_and_next_five_tick_array(
         let next_tick_array_index = pool_state
             .next_initialized_tick_array_start_index(
                 &Some(*tickarray_bitmap_extension),
-                current_vaild_tick_array_start_index,
+                current_valid_tick_array_start_index,
                 zero_for_one,
             )
             .unwrap();
         if next_tick_array_index.is_none() {
             break;
         }
-        current_vaild_tick_array_start_index = next_tick_array_index.unwrap();
+        current_valid_tick_array_start_index = next_tick_array_index.unwrap();
         tick_array_keys.push(
             Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::TICK_ARRAY_SEED.as_bytes(),
+                    states::TICK_ARRAY_SEED.as_bytes(),
                     pool_config.pool_id_account.unwrap().to_bytes().as_ref(),
-                    &current_vaild_tick_array_start_index.to_be_bytes(),
+                    &current_valid_tick_array_start_index.to_be_bytes(),
                 ],
                 &pool_config.raydium_v3_program,
             )
@@ -236,35 +245,54 @@ fn load_cur_and_next_five_tick_array(
     let mut tick_arrays = VecDeque::new();
     for tick_array in tick_array_rsps {
         let tick_array_state =
-            deserialize_anchor_account::<raydium_amm_v3::states::TickArrayState>(
-                &tick_array.unwrap(),
-            )
-            .unwrap();
+            deserialize_anchor_account::<states::TickArrayState>(&tick_array.unwrap()).unwrap();
         tick_arrays.push_back(tick_array_state);
     }
     tick_arrays
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct TokenInfo {
+struct PositionNftTokenInfo {
     key: Pubkey,
+    program: Pubkey,
+    position: Pubkey,
     mint: Pubkey,
     amount: u64,
     decimals: u8,
 }
-fn get_nft_account_and_position_by_owner(
+fn get_all_nft_and_position_by_owner(
     client: &RpcClient,
     owner: &Pubkey,
     raydium_amm_v3_program: &Pubkey,
-) -> (Vec<TokenInfo>, Vec<Pubkey>) {
+) -> Vec<PositionNftTokenInfo> {
+    let mut spl_nfts = get_nft_account_and_position_by_owner(
+        client,
+        owner,
+        spl_token::id(),
+        raydium_amm_v3_program,
+    );
+    let spl_2022_nfts = get_nft_account_and_position_by_owner(
+        client,
+        owner,
+        spl_token_2022::id(),
+        raydium_amm_v3_program,
+    );
+    spl_nfts.extend(spl_2022_nfts);
+    spl_nfts
+}
+fn get_nft_account_and_position_by_owner(
+    client: &RpcClient,
+    owner: &Pubkey,
+    token_program: Pubkey,
+    raydium_amm_v3_program: &Pubkey,
+) -> Vec<PositionNftTokenInfo> {
     let all_tokens = client
-        .get_token_accounts_by_owner(owner, TokenAccountsFilter::ProgramId(spl_token::id()))
+        .get_token_accounts_by_owner(owner, TokenAccountsFilter::ProgramId(token_program))
         .unwrap();
-    let mut nft_account = Vec::new();
-    let mut user_position_account = Vec::new();
+    let mut position_nft_accounts = Vec::new();
     for keyed_account in all_tokens {
         if let UiAccountData::Json(parsed_account) = keyed_account.account.data {
-            if parsed_account.program == "spl-token" {
+            if parsed_account.program == "spl-token" || parsed_account.program == "spl-token-2022" {
                 if let Ok(TokenAccountType::Account(ui_token_account)) =
                     serde_json::from_value(parsed_account.parsed)
                 {
@@ -291,25 +319,23 @@ fn get_nft_account_and_position_by_owner(
 
                     if ui_token_account.token_amount.decimals == 0 && token_amount == 1 {
                         let (position_pda, _) = Pubkey::find_program_address(
-                            &[
-                                raydium_amm_v3::states::POSITION_SEED.as_bytes(),
-                                token.to_bytes().as_ref(),
-                            ],
+                            &[states::POSITION_SEED.as_bytes(), token.to_bytes().as_ref()],
                             &raydium_amm_v3_program,
                         );
-                        nft_account.push(TokenInfo {
+                        position_nft_accounts.push(PositionNftTokenInfo {
                             key: token_account,
+                            program: token_program,
+                            position: position_pda,
                             mint: token,
                             amount: token_amount,
                             decimals: ui_token_account.token_amount.decimals,
                         });
-                        user_position_account.push(position_pda);
                     }
                 }
             }
         }
     }
-    (nft_account, user_position_account)
+    position_nft_accounts
 }
 
 #[derive(Debug, Parser)]
@@ -515,6 +541,9 @@ pub enum CommandsName {
     DecodeTxLog {
         tx_id: String,
     },
+    GetSupportmintPda {
+        mint: Pubkey,
+    },
 }
 // #[cfg(not(feature = "async"))]
 fn main() -> Result<()> {
@@ -536,6 +565,17 @@ fn main() -> Result<()> {
 
     let opts = Opts::parse();
     match opts.command {
+        CommandsName::GetSupportmintPda { mint } => {
+            let pda = Pubkey::find_program_address(
+                &[
+                    states::SUPPORT_MINT_SEED.as_bytes(),
+                    mint.to_bytes().as_ref(),
+                ],
+                &program.id(),
+            )
+            .0;
+            println!("{}", pda);
+        }
         CommandsName::NewMint {
             authority,
             decimals,
@@ -614,7 +654,7 @@ fn main() -> Result<()> {
                 });
             }
 
-            let mint = Keypair::generate(&mut OsRng);
+            let mint = Keypair::new();
             let create_and_init_instr = create_and_init_mint_instr(
                 &pool_config.clone(),
                 token_program,
@@ -642,7 +682,7 @@ fn main() -> Result<()> {
             not_ata,
         } => {
             let mut signers = vec![&payer];
-            let auxiliary_token_keypair = Keypair::generate(&mut OsRng);
+            let auxiliary_token_keypair = Keypair::new();
             let create_ata_instr = if not_ata {
                 signers.push(&auxiliary_token_keypair);
                 create_and_init_auxiliary_token(
@@ -778,7 +818,7 @@ fn main() -> Result<()> {
             }
             let (amm_config_key, __bump) = Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::AMM_CONFIG_SEED.as_bytes(),
+                    states::AMM_CONFIG_SEED.as_bytes(),
                     &config_index.to_be_bytes(),
                 ],
                 &pool_config.raydium_v3_program,
@@ -857,7 +897,7 @@ fn main() -> Result<()> {
                 price_to_sqrt_price_x64(price, mint0_account.decimals, mint1_account.decimals);
             let (amm_config_key, __bump) = Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::AMM_CONFIG_SEED.as_bytes(),
+                    states::AMM_CONFIG_SEED.as_bytes(),
                     &config_index.to_be_bytes(),
                 ],
                 &pool_config.raydium_v3_program,
@@ -867,17 +907,10 @@ fn main() -> Result<()> {
                 "tick:{}, price:{}, sqrt_price_x64:{}, amm_config_key:{}",
                 tick, price, sqrt_price_x64, amm_config_key
             );
-            let observation_account = Keypair::generate(&mut OsRng);
-            let mut create_observation_instr = create_account_rent_exmpt_instr(
-                &pool_config.clone(),
-                &observation_account.pubkey(),
-                pool_config.raydium_v3_program,
-                raydium_amm_v3::states::ObservationState::LEN,
-            )?;
+
             let create_pool_instr = create_pool_instr(
                 &pool_config.clone(),
                 amm_config_key,
-                observation_account.pubkey(),
                 mint0,
                 mint1,
                 mint0_owner,
@@ -886,13 +919,12 @@ fn main() -> Result<()> {
                 sqrt_price_x64,
                 open_time,
             )?;
-            create_observation_instr.extend(create_pool_instr);
 
             // send
-            let signers = vec![&payer, &observation_account];
+            let signers = vec![&payer];
             let recent_hash = rpc_client.get_latest_blockhash()?;
             let txn = Transaction::new_signed_with_payer(
-                &create_observation_instr,
+                &create_pool_instr,
                 Some(&payer.pubkey()),
                 &signers,
                 recent_hash,
@@ -910,17 +942,14 @@ fn main() -> Result<()> {
             let emissions_per_second_x64 = (emissions * fixed_point_64::Q64 as f64) as u128;
             let program = anchor_client.program(pool_config.raydium_v3_program)?;
             println!("{}", pool_config.pool_id_account.unwrap());
-            let pool_account: raydium_amm_v3::states::PoolState =
+            let pool_account: states::PoolState =
                 program.account(pool_config.pool_id_account.unwrap())?;
-            let operator_account_key = Pubkey::find_program_address(
-                &[raydium_amm_v3::states::OPERATION_SEED.as_bytes()],
-                &program.id(),
-            )
-            .0;
+            let operator_account_key =
+                Pubkey::find_program_address(&[states::OPERATION_SEED.as_bytes()], &program.id()).0;
 
             let reward_token_vault = Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::POOL_REWARD_VAULT_SEED.as_bytes(),
+                    states::POOL_REWARD_VAULT_SEED.as_bytes(),
                     pool_config.pool_id_account.unwrap().to_bytes().as_ref(),
                     reward_mint.to_bytes().as_ref(),
                 ],
@@ -964,17 +993,14 @@ fn main() -> Result<()> {
 
             let program = anchor_client.program(pool_config.raydium_v3_program)?;
             println!("{}", pool_config.pool_id_account.unwrap());
-            let pool_account: raydium_amm_v3::states::PoolState =
+            let pool_account: states::PoolState =
                 program.account(pool_config.pool_id_account.unwrap())?;
-            let operator_account_key = Pubkey::find_program_address(
-                &[raydium_amm_v3::states::OPERATION_SEED.as_bytes()],
-                &program.id(),
-            )
-            .0;
+            let operator_account_key =
+                Pubkey::find_program_address(&[states::OPERATION_SEED.as_bytes()], &program.id()).0;
 
             let reward_token_vault = Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::POOL_REWARD_VAULT_SEED.as_bytes(),
+                    states::POOL_REWARD_VAULT_SEED.as_bytes(),
                     pool_config.pool_id_account.unwrap().to_bytes().as_ref(),
                     reward_mint.to_bytes().as_ref(),
                 ],
@@ -1045,56 +1071,59 @@ fn main() -> Result<()> {
             input_amount,
             with_metadata,
         } => {
+            let _ = (tick_lower_price, tick_upper_price);
             while true {
             // load position
-            let (_nft_tokens, positions) = get_nft_account_and_position_by_owner(
+            let position_nft_infos = get_all_nft_and_position_by_owner(
                 &rpc_client,
                 &payer.pubkey(),
                 &pool_config.raydium_v3_program,
             );
+            let positions: Vec<Pubkey> = position_nft_infos
+                .iter()
+                .map(|item| item.position)
+                .collect();
             let rsps = rpc_client.get_multiple_accounts(&positions)?;
             let mut user_positions = Vec::new();
             for rsp in rsps {
                 match rsp {
                     None => continue,
                     Some(rsp) => {
-                        let position = deserialize_anchor_account::<
-                            raydium_amm_v3::states::PersonalPositionState,
-                        >(&rsp)?;
+                        let position =
+                            deserialize_anchor_account::<states::PersonalPositionState>(&rsp)?;
                         user_positions.push(position);
                     }
                 }
             }
             // shuffle user_positions
             user_positions.shuffle(&mut thread_rng());
-            let mut find_position = raydium_amm_v3::states::PersonalPositionState::default();
+            let mut find_position = states::PersonalPositionState::default();
             for position in user_positions {
 
                 // load pool to get observation
-                let pool: raydium_amm_v3::states::PoolState =
+                let pool: states::PoolState =
                 program.account(position.pool_id)?;
-            
+
                 find_position = position.clone();
+                let user_nft_token_info = position_nft_infos
+                    .iter()
+                    .find(|&nft_info| nft_info.mint == find_position.nft_mint)
+                    .unwrap();
                 // check to see if position is earning
                 let current_tick = pool.tick_current;
                 let position_lower_tick = find_position.tick_lower_index;
                 let position_upper_tick = find_position.tick_upper_index;
-                let position_earning = if current_tick > position_lower_tick
-                    && current_tick < position_upper_tick
-                {
-                    true
-                } else {
-                    false
-                };
+                let position_earning = current_tick > position_lower_tick
+                    && current_tick < position_upper_tick;
                 if !position_earning {
 
                     let tick_array_lower_start_index =
-                    raydium_amm_v3::states::TickArrayState::get_array_start_index(
+                    states::TickArrayState::get_array_start_index(
                         find_position.tick_lower_index,
                         pool.tick_spacing.into(),
                     );
                 let tick_array_upper_start_index =
-                    raydium_amm_v3::states::TickArrayState::get_array_start_index(
+                    states::TickArrayState::get_array_start_index(
                         find_position.tick_upper_index,
                         pool.tick_spacing.into(),
                     );
@@ -1104,6 +1133,13 @@ fn main() -> Result<()> {
                         pool_config.tickarray_bitmap_extension.unwrap(),
                         false,
                     ));
+                    let fee_mints_info = get_pool_mints_inverse_fee(
+                        &rpc_client,
+                        pool.token_mint_0,
+                        pool.token_mint_1,
+                        0,
+                        0,
+                    );
                     let decrease_liquidity_instr = decrease_liquidity_instr(
                         &pool_config.clone(),
                         position.pool_id,
@@ -1112,13 +1148,16 @@ fn main() -> Result<()> {
                         pool.token_mint_0,
                         pool.token_mint_1,
                         find_position.nft_mint,
-                        spl_associated_token_account::get_associated_token_address(
+                        user_nft_token_info.key,
+                        spl_associated_token_account::get_associated_token_address_with_program_id(
                             &payer.pubkey(),
                             &pool.token_mint_0,
+                            &fee_mints_info.0.owner,
                         ),
-                        spl_associated_token_account::get_associated_token_address(
+                        spl_associated_token_account::get_associated_token_address_with_program_id(
                             &payer.pubkey(),
                             &pool.token_mint_1,
+                            &fee_mints_info.1.owner,
                         ),
                         remaining_accounts,
                         find_position.liquidity,
@@ -1147,7 +1186,9 @@ fn main() -> Result<()> {
                     // close position
                     let close_position_instr = close_personal_position_instr(
                         &pool_config.clone(),
-                        find_position.nft_mint
+                        find_position.nft_mint,
+                        user_nft_token_info.key,
+                        user_nft_token_info.program,
                     )?;
 
                     // send
@@ -1169,33 +1210,32 @@ fn main() -> Result<()> {
                     let lower_tick_index = current_tick - tick_spacing as i32;
                     let upper_tick_index = current_tick + tick_spacing as i32;
                     let tick_array_lower_start_index =
-                        raydium_amm_v3::states::TickArrayState::get_array_start_index(
+                        states::TickArrayState::get_array_start_index(
                             lower_tick_index,
                             tick_spacing.into(),
                         );
                     let tick_array_upper_start_index =
-                        
-                        raydium_amm_v3::states::TickArrayState::get_array_start_index(
+                        states::TickArrayState::get_array_start_index(
                             upper_tick_index,
                             tick_spacing.into(),
                         );
-                        let tick_lower_price_x64 = tick_math::get_sqrt_price_at_tick(lower_tick_index)?;
-                        let tick_upper_price_x64 = tick_math::get_sqrt_price_at_tick(upper_tick_index)?;
-           
+                    let tick_lower_price_x64 = tick_math::get_sqrt_price_at_tick(lower_tick_index)?;
+                    let tick_upper_price_x64 = tick_math::get_sqrt_price_at_tick(upper_tick_index)?;
+
                     let liquidity = if is_base_0 {
                         liquidity_math::get_liquidity_from_single_amount_0(
                             pool.sqrt_price_x64,
                             tick_lower_price_x64,
                             tick_upper_price_x64,
                             input_amount,
-                        )
+                        )?
                     } else {
                         liquidity_math::get_liquidity_from_single_amount_1(
                             pool.sqrt_price_x64,
                             tick_lower_price_x64,
                             tick_upper_price_x64,
                             input_amount,
-                        )
+                        )?
                     };
                     let (amount_0, amount_1) = liquidity_math::get_delta_amounts_signed(
                         pool.tick_current,
@@ -1236,7 +1276,7 @@ fn main() -> Result<()> {
                         pool_config.tickarray_bitmap_extension.unwrap(),
                         false,
                     ));
-                    let nft_mint = Keypair::generate(&mut OsRng);
+                    let nft_mint = Keypair::new();
 
                     let open_position_instr = open_position_instr(
                         &pool_config.clone(),
@@ -1247,13 +1287,15 @@ fn main() -> Result<()> {
                         pool.token_mint_1,
                         nft_mint.pubkey(),
                         payer.pubkey(),
-                        spl_associated_token_account::get_associated_token_address(
+                        spl_associated_token_account::get_associated_token_address_with_program_id(
                             &payer.pubkey(),
                             &pool.token_mint_0,
+                            &transfer_fee.0.owner,
                         ),
-                        spl_associated_token_account::get_associated_token_address(
+                        spl_associated_token_account::get_associated_token_address_with_program_id(
                             &payer.pubkey(),
                             &pool.token_mint_1,
+                            &transfer_fee.1.owner,
                         ),
                         remaining_accounts,
                         liquidity,
@@ -1280,18 +1322,18 @@ fn main() -> Result<()> {
                     );
                     let signature = send_txn(&rpc_client, &txn, true)?;
                     println!("{}", signature);
-                    
+
 
                 }
                 else {
                     // increase liq by 1/10 current liq
                     let tick_array_lower_start_index =
-                    raydium_amm_v3::states::TickArrayState::get_array_start_index(
+                    states::TickArrayState::get_array_start_index(
                         find_position.tick_lower_index,
                         pool.tick_spacing.into(),
                     );
-                let tick_array_upper_start_index = 
-                    raydium_amm_v3::states::TickArrayState::get_array_start_index(
+                let tick_array_upper_start_index =
+                    states::TickArrayState::get_array_start_index(
                         find_position.tick_upper_index,
                         pool.tick_spacing.into(),
                     );
@@ -1342,13 +1384,16 @@ fn main() -> Result<()> {
                         pool.token_mint_0,
                         pool.token_mint_1,
                         find_position.nft_mint,
-                        spl_associated_token_account::get_associated_token_address(
+                        user_nft_token_info.key,
+                        spl_associated_token_account::get_associated_token_address_with_program_id(
                             &payer.pubkey(),
                             &pool.token_mint_0,
+                            &transfer_fee.0.owner,
                         ),
-                        spl_associated_token_account::get_associated_token_address(
+                        spl_associated_token_account::get_associated_token_address_with_program_id(
                             &payer.pubkey(),
                             &pool.token_mint_1,
+                            &transfer_fee.1.owner,
                         ),
                         remaining_accounts,
                         liquidity,
@@ -1386,24 +1431,26 @@ fn main() -> Result<()> {
             imput_amount,
         } => {
             // load pool to get observation
-            let pool: raydium_amm_v3::states::PoolState =
-                program.account(pool_config.pool_id_account.unwrap())?;
+            let pool: states::PoolState = program.account(pool_config.pool_id_account.unwrap())?;
 
             // load position
-            let (_nft_tokens, positions) = get_nft_account_and_position_by_owner(
+            let position_nft_infos = get_all_nft_and_position_by_owner(
                 &rpc_client,
                 &payer.pubkey(),
                 &pool_config.raydium_v3_program,
             );
+            let positions: Vec<Pubkey> = position_nft_infos
+                .iter()
+                .map(|item| item.position)
+                .collect();
             let rsps = rpc_client.get_multiple_accounts(&positions)?;
             let mut user_positions = Vec::new();
             for rsp in rsps {
                 match rsp {
                     None => continue,
                     Some(rsp) => {
-                        let position = deserialize_anchor_account::<
-                            raydium_amm_v3::states::PersonalPositionState,
-                        >(&rsp)?;
+                        let position =
+                            deserialize_anchor_account::<states::PersonalPositionState>(&rsp)?;
                         user_positions.push(position);
                     }
                 }
@@ -1439,14 +1486,14 @@ fn main() -> Result<()> {
                     tick_lower_price_x64,
                     tick_upper_price_x64,
                     imput_amount,
-                )
+                )?
             } else {
                 liquidity_math::get_liquidity_from_single_amount_1(
                     pool.sqrt_price_x64,
                     tick_lower_price_x64,
                     tick_upper_price_x64,
                     imput_amount,
-                )
+                )?
             };
             let (amount_0, amount_1) = liquidity_math::get_delta_amounts_signed(
                 pool.tick_current,
@@ -1483,17 +1530,15 @@ fn main() -> Result<()> {
                 .checked_add(transfer_fee.1.transfer_fee)
                 .unwrap();
 
-            let tick_array_lower_start_index =
-                raydium_amm_v3::states::TickArrayState::get_array_start_index(
-                    tick_lower_index,
-                    pool.tick_spacing.into(),
-                );
-            let tick_array_upper_start_index =
-                raydium_amm_v3::states::TickArrayState::get_array_start_index(
-                    tick_upper_index,
-                    pool.tick_spacing.into(),
-                );
-            let mut find_position = raydium_amm_v3::states::PersonalPositionState::default();
+            let tick_array_lower_start_index = states::TickArrayState::get_array_start_index(
+                tick_lower_index,
+                pool.tick_spacing.into(),
+            );
+            let tick_array_upper_start_index = states::TickArrayState::get_array_start_index(
+                tick_upper_index,
+                pool.tick_spacing.into(),
+            );
+            let mut find_position = states::PersonalPositionState::default();
             for position in user_positions {
                 if position.pool_id == pool_config.pool_id_account.unwrap()
                     && position.tick_lower_index == tick_lower_index
@@ -1505,6 +1550,10 @@ fn main() -> Result<()> {
             if find_position.nft_mint != Pubkey::default()
                 && find_position.pool_id == pool_config.pool_id_account.unwrap()
             {
+                let user_nft_token_info = position_nft_infos
+                    .iter()
+                    .find(|&nft_info| nft_info.mint == find_position.nft_mint)
+                    .unwrap();
                 // personal position exist
                 let mut remaining_accounts = Vec::new();
                 remaining_accounts.push(AccountMeta::new_readonly(
@@ -1520,13 +1569,16 @@ fn main() -> Result<()> {
                     pool.token_mint_0,
                     pool.token_mint_1,
                     find_position.nft_mint,
-                    spl_associated_token_account::get_associated_token_address(
+                    user_nft_token_info.key,
+                    spl_associated_token_account::get_associated_token_address_with_program_id(
                         &payer.pubkey(),
                         &pool.token_mint_0,
+                        &transfer_fee.0.owner,
                     ),
-                    spl_associated_token_account::get_associated_token_address(
+                    spl_associated_token_account::get_associated_token_address_with_program_id(
                         &payer.pubkey(),
                         &pool.token_mint_1,
+                        &transfer_fee.1.owner,
                     ),
                     remaining_accounts,
                     liquidity,
@@ -1560,39 +1612,39 @@ fn main() -> Result<()> {
             simulate,
         } => {
             // load pool to get observation
-            let pool: raydium_amm_v3::states::PoolState =
-                program.account(pool_config.pool_id_account.unwrap())?;
+            let pool: states::PoolState = program.account(pool_config.pool_id_account.unwrap())?;
 
-            let tick_array_lower_start_index =
-                raydium_amm_v3::states::TickArrayState::get_array_start_index(
-                    tick_lower_index,
-                    pool.tick_spacing.into(),
-                );
-            let tick_array_upper_start_index =
-                raydium_amm_v3::states::TickArrayState::get_array_start_index(
-                    tick_upper_index,
-                    pool.tick_spacing.into(),
-                );
+            let tick_array_lower_start_index = states::TickArrayState::get_array_start_index(
+                tick_lower_index,
+                pool.tick_spacing.into(),
+            );
+            let tick_array_upper_start_index = states::TickArrayState::get_array_start_index(
+                tick_upper_index,
+                pool.tick_spacing.into(),
+            );
             // load position
-            let (_nft_tokens, positions) = get_nft_account_and_position_by_owner(
+            let position_nft_infos = get_all_nft_and_position_by_owner(
                 &rpc_client,
                 &payer.pubkey(),
                 &pool_config.raydium_v3_program,
             );
+            let positions: Vec<Pubkey> = position_nft_infos
+                .iter()
+                .map(|item| item.position)
+                .collect();
             let rsps = rpc_client.get_multiple_accounts(&positions)?;
             let mut user_positions = Vec::new();
             for rsp in rsps {
                 match rsp {
                     None => continue,
                     Some(rsp) => {
-                        let position = deserialize_anchor_account::<
-                            raydium_amm_v3::states::PersonalPositionState,
-                        >(&rsp)?;
+                        let position =
+                            deserialize_anchor_account::<states::PersonalPositionState>(&rsp)?;
                         user_positions.push(position);
                     }
                 }
             }
-            let mut find_position = raydium_amm_v3::states::PersonalPositionState::default();
+            let mut find_position = states::PersonalPositionState::default();
             for position in user_positions {
                 if position.pool_id == pool_config.pool_id_account.unwrap()
                     && position.tick_lower_index == tick_lower_index
@@ -1605,6 +1657,10 @@ fn main() -> Result<()> {
             if find_position.nft_mint != Pubkey::default()
                 && find_position.pool_id == pool_config.pool_id_account.unwrap()
             {
+                let user_nft_token_info = position_nft_infos
+                    .iter()
+                    .find(|&nft_info| nft_info.mint == find_position.nft_mint)
+                    .unwrap();
                 let mut reward_vault_with_user_vault: Vec<Pubkey> = Vec::new();
                 for item in pool.reward_infos.into_iter() {
                     if item.token_mint != Pubkey::default() {
@@ -1666,13 +1722,16 @@ fn main() -> Result<()> {
                     pool.token_mint_0,
                     pool.token_mint_1,
                     find_position.nft_mint,
-                    spl_associated_token_account::get_associated_token_address(
+                    user_nft_token_info.key,
+                    spl_associated_token_account::get_associated_token_address_with_program_id(
                         &payer.pubkey(),
                         &pool.token_mint_0,
+                        &transfer_fee.0.owner,
                     ),
-                    spl_associated_token_account::get_associated_token_address(
+                    spl_associated_token_account::get_associated_token_address_with_program_id(
                         &payer.pubkey(),
                         &pool.token_mint_1,
+                        &transfer_fee.1.owner,
                     ),
                     remaining_accounts,
                     liquidity,
@@ -1687,6 +1746,8 @@ fn main() -> Result<()> {
                     let close_position_instr = close_personal_position_instr(
                         &pool_config.clone(),
                         find_position.nft_mint,
+                        user_nft_token_info.key,
+                        user_nft_token_info.program,
                     )?;
                     decrease_instr.extend(close_position_instr);
                 }
@@ -1736,23 +1797,22 @@ fn main() -> Result<()> {
             let [user_input_account, user_output_account, amm_config_account, pool_account, tickarray_bitmap_extension_account] =
                 array_ref![rsps, 0, 5];
             let user_input_state =
-                spl_token::state::Account::unpack(&user_input_account.as_ref().unwrap().data)
+                StateWithExtensions::<Account>::unpack(&user_input_account.as_ref().unwrap().data)
                     .unwrap();
             let user_output_state =
-                spl_token::state::Account::unpack(&user_output_account.as_ref().unwrap().data)
+                StateWithExtensions::<Account>::unpack(&user_output_account.as_ref().unwrap().data)
                     .unwrap();
-            let amm_config_state = deserialize_anchor_account::<raydium_amm_v3::states::AmmConfig>(
+            let amm_config_state = deserialize_anchor_account::<states::AmmConfig>(
                 amm_config_account.as_ref().unwrap(),
             )?;
-            let pool_state = deserialize_anchor_account::<raydium_amm_v3::states::PoolState>(
-                pool_account.as_ref().unwrap(),
-            )?;
+            let pool_state =
+                deserialize_anchor_account::<states::PoolState>(pool_account.as_ref().unwrap())?;
             let tickarray_bitmap_extension =
-                deserialize_anchor_account::<raydium_amm_v3::states::TickArrayBitmapExtension>(
+                deserialize_anchor_account::<states::TickArrayBitmapExtension>(
                     tickarray_bitmap_extension_account.as_ref().unwrap(),
                 )?;
-            let zero_for_one = user_input_state.mint == pool_state.token_mint_0
-                && user_output_state.mint == pool_state.token_mint_1;
+            let zero_for_one = user_input_state.base.mint == pool_state.token_mint_0
+                && user_output_state.base.mint == pool_state.token_mint_1;
             // load tick_arrays
             let mut tick_arrays = load_cur_and_next_five_tick_array(
                 &rpc_client,
@@ -1800,7 +1860,7 @@ fn main() -> Result<()> {
 
             let current_or_next_tick_array_key = Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::TICK_ARRAY_SEED.as_bytes(),
+                    states::TICK_ARRAY_SEED.as_bytes(),
                     pool_config.pool_id_account.unwrap().to_bytes().as_ref(),
                     &tick_array_indexs.pop_front().unwrap().to_be_bytes(),
                 ],
@@ -1818,7 +1878,7 @@ fn main() -> Result<()> {
                     AccountMeta::new(
                         Pubkey::find_program_address(
                             &[
-                                raydium_amm_v3::states::TICK_ARRAY_SEED.as_bytes(),
+                                states::TICK_ARRAY_SEED.as_bytes(),
                                 pool_config.pool_id_account.unwrap().to_bytes().as_ref(),
                                 &index.to_be_bytes(),
                             ],
@@ -1900,24 +1960,22 @@ fn main() -> Result<()> {
             let [user_input_account, user_output_account, amm_config_account, pool_account, tickarray_bitmap_extension_account, mint0_account, mint1_account] =
                 array_ref![rsps, 0, 7];
 
-            let mut user_input_token_data = user_input_account.clone().unwrap().data;
-            let user_input_state =
-                StateWithExtensionsMut::<Account>::unpack(&mut user_input_token_data)?;
-            let mut user_output_token_data = user_output_account.clone().unwrap().data;
+            let user_input_token_data = user_input_account.clone().unwrap().data;
+            let user_input_state = StateWithExtensions::<Account>::unpack(&user_input_token_data)?;
+            let user_output_token_data = user_output_account.clone().unwrap().data;
             let user_output_state =
-                StateWithExtensionsMut::<Account>::unpack(&mut user_output_token_data)?;
-            let mut mint0_data = mint0_account.clone().unwrap().data;
-            let mint0_state = StateWithExtensionsMut::<Mint>::unpack(&mut mint0_data)?;
-            let mut mint1_data = mint1_account.clone().unwrap().data;
-            let mint1_state = StateWithExtensionsMut::<Mint>::unpack(&mut mint1_data)?;
-            let amm_config_state = deserialize_anchor_account::<raydium_amm_v3::states::AmmConfig>(
+                StateWithExtensions::<Account>::unpack(&user_output_token_data)?;
+            let mint0_data = mint0_account.clone().unwrap().data;
+            let mint0_state = StateWithExtensions::<Mint>::unpack(&mint0_data)?;
+            let mint1_data = mint1_account.clone().unwrap().data;
+            let mint1_state = StateWithExtensions::<Mint>::unpack(&mint1_data)?;
+            let amm_config_state = deserialize_anchor_account::<states::AmmConfig>(
                 amm_config_account.as_ref().unwrap(),
             )?;
-            let pool_state = deserialize_anchor_account::<raydium_amm_v3::states::PoolState>(
-                pool_account.as_ref().unwrap(),
-            )?;
+            let pool_state =
+                deserialize_anchor_account::<states::PoolState>(pool_account.as_ref().unwrap())?;
             let tickarray_bitmap_extension =
-                deserialize_anchor_account::<raydium_amm_v3::states::TickArrayBitmapExtension>(
+                deserialize_anchor_account::<states::TickArrayBitmapExtension>(
                     tickarray_bitmap_extension_account.as_ref().unwrap(),
                 )?;
             let zero_for_one = user_input_state.base.mint == pool_state.token_mint_0
@@ -1996,7 +2054,7 @@ fn main() -> Result<()> {
                     AccountMeta::new(
                         Pubkey::find_program_address(
                             &[
-                                raydium_amm_v3::states::TICK_ARRAY_SEED.as_bytes(),
+                                states::TICK_ARRAY_SEED.as_bytes(),
                                 pool_config.pool_id_account.unwrap().to_bytes().as_ref(),
                                 &index.to_be_bytes(),
                             ],
@@ -2066,23 +2124,26 @@ fn main() -> Result<()> {
         }
         CommandsName::PPositionByOwner { user_wallet } => {
             // load position
-            let (_nft_tokens, positions) = get_nft_account_and_position_by_owner(
+            let position_nft_infos = get_all_nft_and_position_by_owner(
                 &rpc_client,
                 &user_wallet,
                 &pool_config.raydium_v3_program,
             );
+            let positions: Vec<Pubkey> = position_nft_infos
+                .iter()
+                .map(|item| item.position)
+                .collect();
             let rsps = rpc_client.get_multiple_accounts(&positions)?;
             let mut user_positions = Vec::new();
             for rsp in rsps {
                 match rsp {
                     None => continue,
                     Some(rsp) => {
-                        let position = deserialize_anchor_account::<
-                            raydium_amm_v3::states::PersonalPositionState,
-                        >(&rsp)?;
+                        let position =
+                            deserialize_anchor_account::<states::PersonalPositionState>(&rsp)?;
                         let (personal_position_key, __bump) = Pubkey::find_program_address(
                             &[
-                                raydium_amm_v3::states::POSITION_SEED.as_bytes(),
+                                states::POSITION_SEED.as_bytes(),
                                 position.nft_mint.to_bytes().as_ref(),
                             ],
                             &program.id(),
@@ -2100,24 +2161,20 @@ fn main() -> Result<()> {
                 pool_config.pool_id_account.unwrap()
             };
             println!("pool_id:{}", pool_id);
-            let pool: raydium_amm_v3::states::PoolState = program.account(pool_id)?;
+            let pool: states::PoolState = program.account(pool_id)?;
 
             let tick_array_start_index =
-                raydium_amm_v3::states::TickArrayState::get_array_start_index(
-                    tick,
-                    pool.tick_spacing.into(),
-                );
+                states::TickArrayState::get_array_start_index(tick, pool.tick_spacing.into());
             let program = anchor_client.program(pool_config.raydium_v3_program)?;
             let (tick_array_key, __bump) = Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::TICK_ARRAY_SEED.as_bytes(),
+                    states::TICK_ARRAY_SEED.as_bytes(),
                     pool_id.to_bytes().as_ref(),
                     &tick_array_start_index.to_be_bytes(),
                 ],
                 &program.id(),
             );
-            let mut tick_array_account: raydium_amm_v3::states::TickArrayState =
-                program.account(tick_array_key)?;
+            let mut tick_array_account: states::TickArrayState = program.account(tick_array_key)?;
             let tick_state = tick_array_account
                 .get_tick_state_mut(tick, pool.tick_spacing.into())
                 .unwrap();
@@ -2132,48 +2189,44 @@ fn main() -> Result<()> {
             println!("mint0:{}, mint1:{}", token_mint_0, token_mint_1);
         }
         CommandsName::PMint { mint } => {
-            let mint_data = &mut rpc_client.get_account_data(&mint)?;
-            let mint_state = StateWithExtensionsMut::<Mint>::unpack(mint_data)?;
+            let mint_data = &rpc_client.get_account_data(&mint)?;
+            let mint_state = StateWithExtensions::<Mint>::unpack(mint_data)?;
             println!("mint_state:{:?}", mint_state);
             let extensions = get_account_extensions(&mint_state);
             println!("mint_extensions:{:#?}", extensions);
         }
         CommandsName::PToken { token } => {
-            let token_data = &mut rpc_client.get_account_data(&token)?;
-            let token_state = StateWithExtensionsMut::<Account>::unpack(token_data)?;
+            let token_data = &rpc_client.get_account_data(&token)?;
+            let token_state = StateWithExtensions::<Account>::unpack(token_data)?;
             println!("token_state:{:?}", token_state);
             let extensions = get_account_extensions(&token_state);
             println!("token_extensions:{:#?}", extensions);
         }
         CommandsName::POperation => {
-            let (operation_account_key, __bump) = Pubkey::find_program_address(
-                &[raydium_amm_v3::states::OPERATION_SEED.as_bytes()],
-                &program.id(),
-            );
+            let (operation_account_key, __bump) =
+                Pubkey::find_program_address(&[states::OPERATION_SEED.as_bytes()], &program.id());
             println!("{}", operation_account_key);
-            let operation_account: raydium_amm_v3::states::OperationState =
+            let operation_account: states::OperationState =
                 program.account(operation_account_key)?;
             println!("{:#?}", operation_account);
         }
         CommandsName::PObservation => {
-            let pool: raydium_amm_v3::states::PoolState =
-                program.account(pool_config.pool_id_account.unwrap())?;
+            let pool: states::PoolState = program.account(pool_config.pool_id_account.unwrap())?;
             println!("{}", pool.observation_key);
-            let observation_account: raydium_amm_v3::states::ObservationState =
+            let observation_account: states::ObservationState =
                 program.account(pool.observation_key)?;
             println!("{:#?}", observation_account);
         }
         CommandsName::PConfig { config_index } => {
             let (amm_config_key, __bump) = Pubkey::find_program_address(
                 &[
-                    raydium_amm_v3::states::AMM_CONFIG_SEED.as_bytes(),
+                    states::AMM_CONFIG_SEED.as_bytes(),
                     &config_index.to_be_bytes(),
                 ],
                 &program.id(),
             );
             println!("{}", amm_config_key);
-            let amm_config_account: raydium_amm_v3::states::AmmConfig =
-                program.account(amm_config_key)?;
+            let amm_config_account: states::AmmConfig = program.account(amm_config_key)?;
             println!("{:#?}", amm_config_account);
         }
         CommandsName::PriceToTick { price } => {
@@ -2195,7 +2248,7 @@ fn main() -> Result<()> {
                 "tick:{}, tick_spacing:{},tick_array_start_index:{}",
                 tick,
                 tick_spacing,
-                raydium_amm_v3::states::TickArrayState::get_array_start_index(tick, tick_spacing,)
+                states::TickArrayState::get_array_start_index(tick, tick_spacing,)
             );
         }
         CommandsName::LiquidityToAmounts {
@@ -2203,9 +2256,9 @@ fn main() -> Result<()> {
             tick_upper,
             liquidity,
         } => {
-            let pool_account: raydium_amm_v3::states::PoolState =
+            let pool_account: states::PoolState =
                 program.account(pool_config.pool_id_account.unwrap())?;
-            let amounts = raydium_amm_v3::libraries::get_delta_amounts_signed(
+            let amounts = libraries::get_delta_amounts_signed(
                 pool_account.tick_current,
                 pool_account.sqrt_price_x64,
                 tick_lower,
@@ -2229,15 +2282,14 @@ fn main() -> Result<()> {
                             8 + 1 + size_of::<Pubkey>(),
                             &pool_id.to_bytes(),
                         )),
-                        RpcFilterType::DataSize(
-                            raydium_amm_v3::states::PersonalPositionState::LEN as u64,
-                        ),
+                        RpcFilterType::DataSize(states::PersonalPositionState::LEN as u64),
                     ]),
                     account_config: RpcAccountInfoConfig {
                         encoding: Some(UiAccountEncoding::Base64),
                         ..RpcAccountInfoConfig::default()
                     },
                     with_context: Some(false),
+                    sort_results: None,
                 },
             )?;
 
@@ -2245,9 +2297,8 @@ fn main() -> Result<()> {
             let mut total_fees_owed_1 = 0;
             let mut total_reward_owed = 0;
             for position in position_accounts_by_pool {
-                let personal_position = deserialize_anchor_account::<
-                    raydium_amm_v3::states::PersonalPositionState,
-                >(&position.1)?;
+                let personal_position =
+                    deserialize_anchor_account::<states::PersonalPositionState>(&position.1)?;
                 if personal_position.pool_id == pool_id {
                     println!(
                         "personal_position:{}, lower:{}, upper:{}, liquidity:{}, token_fees_owed_0:{}, token_fees_owed_1:{}, reward_amount_owed:{}, fee_growth_inside:{}, fee_growth_inside_1:{}, reward_inside:{}",
@@ -2287,22 +2338,20 @@ fn main() -> Result<()> {
                             8 + 1,
                             &pool_id.to_bytes(),
                         )),
-                        RpcFilterType::DataSize(
-                            raydium_amm_v3::states::ProtocolPositionState::LEN as u64,
-                        ),
+                        RpcFilterType::DataSize(states::ProtocolPositionState::LEN as u64),
                     ]),
                     account_config: RpcAccountInfoConfig {
                         encoding: Some(UiAccountEncoding::Base64Zstd),
                         ..RpcAccountInfoConfig::default()
                     },
                     with_context: Some(false),
+                    sort_results: None,
                 },
             )?;
 
             for position in position_accounts_by_pool {
-                let protocol_position = deserialize_anchor_account::<
-                    raydium_amm_v3::states::ProtocolPositionState,
-                >(&position.1)?;
+                let protocol_position =
+                    deserialize_anchor_account::<states::ProtocolPositionState>(&position.1)?;
                 if protocol_position.pool_id == pool_id {
                     println!(
                         "protocol_position:{} lower_index:{}, upper_index:{}, liquidity:{}",
@@ -2326,20 +2375,20 @@ fn main() -> Result<()> {
                 RpcProgramAccountsConfig {
                     filters: Some(vec![
                         RpcFilterType::Memcmp(Memcmp::new_base58_encoded(8, &pool_id.to_bytes())),
-                        RpcFilterType::DataSize(raydium_amm_v3::states::TickArrayState::LEN as u64),
+                        RpcFilterType::DataSize(states::TickArrayState::LEN as u64),
                     ]),
                     account_config: RpcAccountInfoConfig {
                         encoding: Some(UiAccountEncoding::Base64Zstd),
                         ..RpcAccountInfoConfig::default()
                     },
                     with_context: Some(false),
+                    sort_results: None,
                 },
             )?;
 
             for tick_array in tick_arrays_by_pool {
-                let tick_array_state = deserialize_anchor_account::<
-                    raydium_amm_v3::states::TickArrayState,
-                >(&tick_array.1)?;
+                let tick_array_state =
+                    deserialize_anchor_account::<states::TickArrayState>(&tick_array.1)?;
                 if tick_array_state.pool_id == pool_id {
                     println!(
                         "tick_array:{}, {}, {}",
@@ -2362,7 +2411,7 @@ fn main() -> Result<()> {
                 pool_config.pool_id_account.unwrap()
             };
             println!("pool_id:{}", pool_id);
-            let pool_account: raydium_amm_v3::states::PoolState = program.account(pool_id)?;
+            let pool_account: states::PoolState = program.account(pool_id)?;
             println!("{:#?}", pool_account);
         }
         CommandsName::PBitmapExtension { bitmap_extension } => {
@@ -2372,18 +2421,16 @@ fn main() -> Result<()> {
                 pool_config.tickarray_bitmap_extension.unwrap()
             };
             println!("bitmap_extension:{}", bitmap_extension);
-            let bitmap_extension_account: raydium_amm_v3::states::TickArrayBitmapExtension =
+            let bitmap_extension_account: states::TickArrayBitmapExtension =
                 program.account(bitmap_extension)?;
             println!("{:#?}", bitmap_extension_account);
         }
         CommandsName::PProtocol { protocol_id } => {
-            let protocol_account: raydium_amm_v3::states::ProtocolPositionState =
-                program.account(protocol_id)?;
+            let protocol_account: states::ProtocolPositionState = program.account(protocol_id)?;
             println!("{:#?}", protocol_account);
         }
         CommandsName::PPersonal { personal_id } => {
-            let personal_account: raydium_amm_v3::states::PersonalPositionState =
-                program.account(personal_id)?;
+            let personal_account: states::PersonalPositionState = program.account(personal_id)?;
             println!("{:#?}", personal_account);
         }
         CommandsName::DecodeInstruction { instr_hex_data } => {

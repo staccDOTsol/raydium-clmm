@@ -2,6 +2,7 @@ use crate::error::ErrorCode;
 use crate::states::*;
 use crate::swap_v2::{exact_internal_v2, SwapSingleV2};
 use anchor_lang::prelude::*;
+use anchor_spl::memo::Memo;
 use anchor_spl::{
     token::Token,
     token_interface::{Mint, Token2022, TokenAccount},
@@ -13,7 +14,11 @@ pub struct SwapRouterBaseIn<'info> {
     pub payer: Signer<'info>,
 
     /// The token account that pays input tokens for the swap
-    #[account(mut)]
+    #[account(
+        mut,
+        token::mint = input_token_mint,
+        token::authority = payer,
+    )]
     pub input_token_account: InterfaceAccount<'info, TokenAccount>,
 
     /// The mint of input token
@@ -25,15 +30,12 @@ pub struct SwapRouterBaseIn<'info> {
     /// SPL program 2022 for token transfers
     pub token_program_2022: Program<'info, Token2022>,
 
-    /// CHECK:
-    // #[account(
-    //     address = spl_memo::id()
-    // )]
-    pub memo_program: UncheckedAccount<'info>,
+    /// Memo program
+    pub memo_program: Program<'info, Memo>,
 }
 
-pub fn swap_router_base_in<'a, 'b, 'c: 'info, 'info>(
-    ctx: Context<'a, 'b, 'c, 'info, SwapRouterBaseIn<'info>>,
+pub fn swap_router_base_in<'info>(
+    ctx: Context<'info, SwapRouterBaseIn<'info>>,
     amount_in: u64,
     amount_out_minimum: u64,
 ) -> Result<()> {
@@ -43,7 +45,7 @@ pub fn swap_router_base_in<'a, 'b, 'c: 'info, 'info>(
     let mut accounts: &[AccountInfo] = ctx.remaining_accounts;
     while !accounts.is_empty() {
         let mut remaining_accounts = accounts.iter();
-        let account_info = remaining_accounts.next().unwrap();
+        let account_info = remaining_accounts.next().ok_or(ErrorCode::AccountLack)?;
         if accounts.len() != ctx.remaining_accounts.len()
             && account_info.data_len() != AmmConfig::LEN
         {
@@ -51,22 +53,24 @@ pub fn swap_router_base_in<'a, 'b, 'c: 'info, 'info>(
             continue;
         }
         let amm_config = Box::new(Account::<AmmConfig>::try_from(account_info)?);
-        let pool_state_loader =
-            AccountLoader::<PoolState>::try_from(remaining_accounts.next().unwrap())?;
+        let pool_state_loader = AccountLoader::<PoolState>::try_from(
+            remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
+        )?;
         let output_token_account = Box::new(InterfaceAccount::<TokenAccount>::try_from(
-            &remaining_accounts.next().unwrap(),
+            remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
         )?);
         let input_vault = Box::new(InterfaceAccount::<TokenAccount>::try_from(
-            remaining_accounts.next().unwrap(),
+            remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
         )?);
         let output_vault = Box::new(InterfaceAccount::<TokenAccount>::try_from(
-            remaining_accounts.next().unwrap(),
+            remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
         )?);
         let output_token_mint = Box::new(InterfaceAccount::<Mint>::try_from(
-            remaining_accounts.next().unwrap(),
+            remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
         )?);
-        let observation_state =
-            AccountLoader::<ObservationState>::try_from(remaining_accounts.next().unwrap())?;
+        let observation_state = AccountLoader::<ObservationState>::try_from(
+            remaining_accounts.next().ok_or(ErrorCode::AccountLack)?,
+        )?;
 
         {
             let pool_state = pool_state_loader.load()?;
