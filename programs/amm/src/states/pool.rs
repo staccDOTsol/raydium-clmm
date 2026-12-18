@@ -136,9 +136,13 @@ pub struct PoolState {
 
     /// Dynamic fee info
     pub dynamic_fee_info: DynamicFeeInfo,
+
+    pub winner_winner_chickum_dinner: Pubkey,
+
+    pub nft_winner_winner_chickum_dinner: Pubkey,
     // Unused bytes for future upgrades.
     pub padding1: [u64; 14],
-    pub padding2: [u64; 32],
+    pub padding2: [u64; 24],
 }
 
 impl PoolState {
@@ -166,8 +170,9 @@ impl PoolState {
         + 8 * 16
         + 8 * 8
         + DynamicFeeInfo::LEN // 80
+        + 32 * 2
         + 8 * 14
-        + 8 * 32;
+        + 8 * 24;
 
     pub fn seeds(&self) -> [&[u8]; 6] {
         [
@@ -235,8 +240,10 @@ impl PoolState {
         self.open_time = open_time;
         self.recent_epoch = get_recent_epoch()?;
         self.dynamic_fee_info = DynamicFeeInfo::default();
+        self.winner_winner_chickum_dinner = Pubkey::default();
+        self.nft_winner_winner_chickum_dinner = Pubkey::default();
         self.padding1 = [0; 14];
-        self.padding2 = [0; 32];
+        self.padding2 = [0; 24];
         self.observation_key = observation_state_key;
 
         Ok(())
@@ -1982,6 +1989,8 @@ pub mod pool_test {
             let pool_open_time: u64 = 0x1203456789abcdef;
             let recent_epoch: u64 = 0x1023456789abcdef;
             let dynamic_fee_info_data = [0u8; DynamicFeeInfo::LEN];
+            let winner_winner_chickum_dinner = Pubkey::new_unique();
+            let nft_winner_winner_chickum_dinner = Pubkey::new_unique();
             let mut padding1: [u64; 14] = [0u64; 14];
             let mut padding1_data = [0u8; 8 * 14];
             let mut offset = 0;
@@ -1991,10 +2000,10 @@ pub mod pool_test {
                 offset += 8;
             }
             assert_eq!(offset, padding1_data.len());
-            let mut padding2: [u64; 32] = [0u64; 32];
-            let mut padding2_data = [0u8; 8 * 32];
+            let mut padding2: [u64; 24] = [0u64; 24];
+            let mut padding2_data = [0u8; 8 * 24];
             let mut offset = 0;
-            for i in 24..(24 + 32) {
+            for i in 24..(24 + 24) {
                 padding2[i - 24] = u64::MAX - i as u64;
                 padding2_data[offset..offset + 8].copy_from_slice(&padding2[i - 24].to_le_bytes());
                 offset += 8;
@@ -2075,10 +2084,16 @@ pub mod pool_test {
             offset += 8;
             pool_data[offset..offset + DynamicFeeInfo::LEN].copy_from_slice(&dynamic_fee_info_data);
             offset += DynamicFeeInfo::LEN;
+            pool_data[offset..offset + 32]
+                .copy_from_slice(&winner_winner_chickum_dinner.to_bytes());
+            offset += 32;
+            pool_data[offset..offset + 32]
+                .copy_from_slice(&nft_winner_winner_chickum_dinner.to_bytes());
+            offset += 32;
             pool_data[offset..offset + 8 * 14].copy_from_slice(&padding1_data);
             offset += 8 * 14;
-            pool_data[offset..offset + 8 * 32].copy_from_slice(&padding2_data);
-            offset += 8 * 32;
+            pool_data[offset..offset + 8 * 24].copy_from_slice(&padding2_data);
+            offset += 8 * 24;
 
             // len check
             assert_eq!(offset, pool_data.len());
@@ -2177,6 +2192,14 @@ pub mod pool_test {
             assert_eq!(unpack_open_time, pool_open_time);
             let unpack_recent_epoch = unpack_data.recent_epoch;
             assert_eq!(unpack_recent_epoch, recent_epoch);
+            let unpack_winner_winner_chickum_dinner = unpack_data.winner_winner_chickum_dinner;
+            assert_eq!(unpack_winner_winner_chickum_dinner, winner_winner_chickum_dinner);
+            let unpack_nft_winner_winner_chickum_dinner =
+                unpack_data.nft_winner_winner_chickum_dinner;
+            assert_eq!(
+                unpack_nft_winner_winner_chickum_dinner,
+                nft_winner_winner_chickum_dinner
+            );
             let unpack_padding1 = unpack_data.padding1;
             assert_eq!(unpack_padding1, padding1);
             let unpack_padding2 = unpack_data.padding2;

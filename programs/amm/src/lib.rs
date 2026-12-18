@@ -2,6 +2,7 @@ pub mod error;
 pub mod instructions;
 pub mod libraries;
 pub mod states;
+pub mod switchboard;
 pub mod util;
 
 use anchor_lang::prelude::*;
@@ -394,7 +395,14 @@ pub mod raydium_clmm {
     ) -> Result<()> {
         instructions::collect_protocol_fee(ctx, amount_0_requested, amount_1_requested)
     }
-
+    
+    // Magik! we realign incentives cuz it is more palatable than redistributing wealth
+    
+    pub fn chickum_dinners(
+        ctx: Context<ChickumDinners>,
+    ) -> Result<()> {
+        instructions::chickum_dinners(ctx)
+    }
     /// Collect the fund fee accrued to the pool
     ///
     /// # Arguments
